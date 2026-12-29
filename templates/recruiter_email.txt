@@ -1,0 +1,16 @@
+Olá{{ ' ' + recruiter_name if recruiter_name else '' }}, tudo bem?
+
+Vi sua publicação referente à oportunidade de {{ job_title }}{{ ' na ' + company if company and company != 'Não informada' else '' }} e gostaria de me candidatar.
+
+{{ custom_pitch }}
+
+Segue em anexo o meu currículo atualizado e adaptado para os requisitos da vaga. Também deixo meus links para facilitar sua análise:
+- Portfólio: {{ portfolio_url }}
+- GitHub: {{ github_url }}
+- LinkedIn: {{ linkedin_url }}
+
+Fico à disposição para conversar e realizar eventuais etapas técnicas. Muito obrigado pela atenção!
+
+Atenciosamente,
+{{ full_name }}
+{{ phone }} | {{ email }}

@@ -1,0 +1,118 @@
+# ==============================================================================
+# MASTER PROFILE (EXEMPLO) — Copie para config/master_profile.yaml e preencha
+# REGRA DE OURO: A IA só pode selecionar, reordenar e adaptar o foco a partir
+# destes dados reais. É estritamente proibido inventar experiências ou habilidades.
+# ==============================================================================
+
+personal:
+  full_name: "Maria Silva"
+  phone: "+55 (11) 99999-0000"
+  email: "maria.silva@exemplo.com"
+  location: "Cornélio Procópio, PR"
+  location_note: "Remoto / PR"
+  linkedin_url: "https://www.linkedin.com/in/exemplo/"
+  linkedin_label: "linkedin.com/in/exemplo"
+  github_url: "https://github.com/exemplo"
+  github_label: "github.com/exemplo"
+  portfolio_url: ""
+  portfolio_label: ""
+
+tracks:
+  backend:
+    headline: "Desenvolvedora Back-end | Node.js, Python e SQL"
+    summary: >
+      Estudante de Análise e Desenvolvimento de Sistemas com experiência prática em APIs REST,
+      bancos de dados relacionais (PostgreSQL, MySQL) e automação com Docker. Busco oportunidade
+      de Estágio ou Desenvolvedora Júnior CLT.
+  data:
+    headline: "Analista de Dados & BI | SQL, Python, Power BI e Excel"
+    summary: >
+      Estudante de Análise e Desenvolvimento de Sistemas com vivência em consultas SQL,
+      modelagem relacional, Power BI, Excel e automação de relatórios em Python.
+      Busco oportunidade de Estágio ou Analista de Dados Júnior CLT.
+  ai:
+    headline: "Desenvolvedora de IA Aplicada & Automação | Python, LLMs e APIs"
+    summary: >
+      Estudante de tecnologia com projetos práticos integrando modelos de linguagem (Gemini/OpenAI),
+      OCR, automação de fluxos e containers Docker. Busco Estágio ou Júnior CLT em IA e Automação.
+  fullstack:
+    headline: "Desenvolvedora Full-Stack | Node.js, React, TypeScript e SQL"
+    summary: >
+      Estudante de tecnologia com experiência em aplicações web Full-Stack com Node.js, React,
+      TypeScript e PostgreSQL. Busco oportunidade de Estágio ou Júnior CLT.
+
+skills:
+  - category: "Linguagens & Back-end"
+    items:
+      - name: "Python"
+        tracks: ["ai", "data", "backend"]
+      - name: "Node.js"
+        tracks: ["backend", "fullstack", "ai"]
+      - name: "SQL"
+        tracks: ["data", "backend", "ai"]
+      - name: "TypeScript"
+        tracks: ["backend", "fullstack"]
+  - category: "Dados, IA & Ferramentas"
+    items:
+      - name: "PostgreSQL"
+        tracks: ["backend", "data", "fullstack"]
+      - name: "MySQL"
+        tracks: ["data", "backend"]
+      - name: "Power BI"
+        tracks: ["data"]
+      - name: "Google Gemini API"
+        tracks: ["ai", "backend"]
+      - name: "Docker & Git"
+        tracks: ["backend", "ai", "fullstack", "data"]
+
+experiences:
+  - id: "exp_1"
+    role: "Estagiária de Tecnologia e Dados"
+    organization: "Empresa Exemplo"
+    location: "Cornélio Procópio, PR"
+    period: "2025 – Atual"
+    tracks: ["backend", "data", "ai", "fullstack"]
+    bullets:
+      - text: "Consultas SQL (MySQL/PostgreSQL), validação de dados e construção de relatórios gerenciais."
+        tracks: ["data", "backend", "ai", "fullstack"]
+      - text: "Automação de tarefas internas com Python, integração de APIs e documentação técnica."
+        tracks: ["ai", "backend", "data"]
+
+projects:
+  - id: "proj_ai"
+    name: "Assistente de Automação com IA (Exemplo)"
+    repo_url: "https://github.com/exemplo/ai-assistant"
+    stack: "Python, Google Gemini API, SQLite, Docker"
+    tracks: ["ai", "backend"]
+    priority: 9
+    description: "Pipeline de automação integrando LLMs, extração de texto (OCR) e persistência em SQLite."
+  - id: "proj_data"
+    name: "Game Rental Database System — SQL Analítico (Exemplo)"
+    repo_url: "https://github.com/exemplo/sql-analytics"
+    stack: "PostgreSQL, MySQL, Modelagem ER, Power BI"
+    tracks: ["data", "backend"]
+    priority: 9
+    description: "Modelagem relacional normalizada e consultas SQL analíticas para indicadores de negócio."
+  - id: "proj_backend"
+    name: "FloraCare API — Backend & Docker (Exemplo)"
+    repo_url: "https://github.com/exemplo/backend-api"
+    stack: "Node.js, Express, PostgreSQL, Docker"
+    tracks: ["backend", "ai", "fullstack"]
+    priority: 8
+    description: "API REST em Node.js e PostgreSQL com autenticação JWT e deploy em container Docker."
+
+education:
+  - degree: "Tecnólogo em Análise e Desenvolvimento de Sistemas (5º Período)"
+    institution: "Instituição de Ensino Exemplo"
+    period: "2025 – Jun 2028 (previsão)"
+    notes: "Disponibilidade para estágio (6h/dia) ou tempo integral"
+
+certifications:
+  - name: "Python para Análise de Dados"
+    tracks: ["ai", "data", "backend"]
+  - name: "Banco de Dados SQL e Power BI"
+    tracks: ["data", "backend"]
+
+languages:
+  - "Português: Nativo"
+  - "Inglês: Intermediário"

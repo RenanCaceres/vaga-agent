@@ -1,0 +1,93 @@
+# ==============================================================================
+# SEARCH QUERIES — Fontes seguras 24/7 para Estágio e Júnior (Back-end, Dados e IA)
+# ==============================================================================
+
+# 1. Busca de posts públicos de recrutadores no LinkedIn (últimas 24h)
+# Queries limpas sem operador booleano OR/parênteses para máxima compatibilidade
+# com Serper Free (2.500 grátis), Tavily (1.000/mês) e SerpApi (250/mês)!
+linkedin_post_queries:
+  - query: 'site:linkedin.com/posts estágio backend node python currículo'
+    track_hint: "backend"
+    priority: 1
+  - query: 'site:linkedin.com/posts estágio análise de dados SQL Power BI currículo'
+    track_hint: "data"
+    priority: 1
+  - query: 'site:linkedin.com/posts vaga estágio inteligência artificial IA python currículo'
+    track_hint: "ai"
+    priority: 1
+  - query: 'site:linkedin.com/posts vaga desenvolvedor backend júnior remoto CLT currículo'
+    track_hint: "backend"
+    priority: 2
+  - query: 'site:linkedin.com/posts vaga analista de dados júnior SQL remoto currículo'
+    track_hint: "data"
+    priority: 2
+  - query: 'site:linkedin.com/posts vaga estágio TI Londrina Paraná currículo'
+    track_hint: "backend"
+    priority: 1
+
+# 1b. Busca de vagas públicas na Gupy (para o agente apenas registrar candidatura e deixar eventuais testes para você via e-mail)
+gupy_job_queries:
+  - query: 'site:gupy.io/jobs estágio desenvolvimento backend remoto'
+    track_hint: "backend"
+    priority: 1
+  - query: 'site:gupy.io/jobs estágio análise de dados SQL Power BI'
+    track_hint: "data"
+    priority: 1
+  - query: 'site:gupy.io/jobs desenvolvedor júnior backend python node remoto'
+    track_hint: "backend"
+    priority: 2
+
+# 2. Repositórios públicos de vagas tech no GitHub (API oficial gratuita)
+github_job_repos:
+  - owner: "backend-br"
+    repo: "vagas"
+    track_hint: "backend"
+  - owner: "dados-br"
+    repo: "vagas"
+    track_hint: "data"
+  - owner: "frontendbr"
+    repo: "vagas"
+    track_hint: "fullstack"
+  - owner: "react-brasil"
+    repo: "vagas"
+    track_hint: "fullstack"
+
+# 3. Palavras-chave para APIs públicas (Adzuna, Jooble, Remotive, Arbeitnow)
+public_api_keywords:
+  - "estagio desenvolvimento backend"
+  - "estagio analise de dados"
+  - "estagio inteligencia artificial"
+  - "desenvolvedor backend junior"
+  - "analista de dados junior"
+  - "desenvolvedor python junior"
+  - "desenvolvedor node junior"
+  - "inteligencia artificial junior"
+
+# 4. Filtros rápidos de pré-triagem
+include_level_keywords:
+  - "estágio"
+  - "estagio"
+  - "estagiário"
+  - "estagiario"
+  - "intern"
+  - "internship"
+  - "trainee"
+  - "júnior"
+  - "junior"
+  - "jr"
+  - "entry level"
+  - "iniciante"
+
+exclude_level_keywords:
+  - "sênior"
+  - "senior"
+  - "sr."
+  - "pleno"
+  - "staff"
+  - "principal"
+  - "tech lead"
+  - "especialista"
+  - "gerente"
+  - "coordenador"
+  - "head of"
+  - "arquitet"

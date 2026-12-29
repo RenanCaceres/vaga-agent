@@ -1,0 +1,95 @@
+# ==============================================================================
+# QA BANK (EXEMPLO) — Copie para config/qa_bank.yaml e personalize suas respostas
+# ==============================================================================
+
+candidate_rules:
+  apply_internships: true
+  apply_junior_clt: true
+  # REGRA RÍGIDA: false = vagas PJ NUNCA recebem candidatura automática (vão para revisão manual)
+  apply_pj_automatically: false
+  send_pj_for_manual_review: true
+  # true = apenas vagas para o Brasil (descarta vagas internacionais)
+  only_brazil_jobs: true
+  accepts_remote: true
+  hybrid_max_distance_km: 50
+  hybrid_allowed_cities_50km:
+    - "Cornélio Procópio"
+    - "Londrina"
+    - "Cambé"
+    - "Ibiporã"
+    - "Bandeirantes"
+    - "Assaí"
+    - "Uraí"
+  accepts_onsite_hybrid_regions:
+    - "Cornélio Procópio"
+    - "Londrina"
+    - "Cambé"
+  accepts_relocation: true
+  accepts_night_shift: true
+  priority_tracks:
+    - "ai"
+    - "backend"
+    - "data"
+    - "fullstack"
+
+salary_expectations:
+  estagio_remoto_brl: 1000
+  estagio_presencial_hibrido_brl: 1200
+  junior_clt_brl: 2000
+
+faq:
+  - key: "nome_completo"
+    patterns: ["nome completo", "full name", "seu nome", "nome e sobrenome"]
+    answer: "Maria Silva"
+
+  - key: "email"
+    patterns: ["e-mail", "email", "correio eletrônico"]
+    answer: "maria.silva@exemplo.com"
+
+  - key: "telefone"
+    patterns: ["telefone", "celular", "whatsapp", "phone"]
+    answer: "+55 (11) 99999-0000"
+
+  - key: "cidade_estado"
+    patterns: ["cidade", "município", "onde você mora", "localização", "endereço"]
+    answer: "Cornélio Procópio - PR"
+
+  - key: "curso_faculdade"
+    patterns: ["curso", "graduação", "faculdade", "universidade", "instituição de ensino"]
+    answer: "Análise e Desenvolvimento de Sistemas"
+
+  - key: "periodo_atual"
+    patterns: ["qual período", "semestre atual", "período atual", "semestre"]
+    answer: "5º período"
+
+  - key: "previsao_formatura"
+    patterns: ["previsão de formatura", "data de formatura", "conclusão do curso", "quando se forma"]
+    answer: "30/06/2028"
+
+  - key: "disponibilidade_inicio"
+    patterns: ["disponibilidade de início", "quando pode começar", "início imediato"]
+    answer: "Imediata"
+
+  - key: "disponibilidade_mudanca"
+    patterns: ["disponibilidade para mudança", "aceita mudança", "mudar de cidade", "relocation"]
+    answer: "Sim, disponível para remoto, híbrido na minha região ou mudança para presencial."
+
+  - key: "nivel_ingles"
+    patterns: ["nível de inglês", "inglês", "english level", "idiomas"]
+    answer: "Inglês Intermediário"
+
+  - key: "cnh"
+    patterns: ["possui cnh", "carteira de motorista", "habilitação", "cnh"]
+    answer: "Sim, possuo CNH."
+
+  - key: "pcd"
+    patterns: ["pcd", "pessoa com deficiência", "possui alguma deficiência"]
+    answer: "Não"
+
+  - key: "diversidade_orientacao"
+    patterns: ["orientação sexual", "lgbt", "lgbtqia", "diversidade"]
+    answer: "Prefiro não informar"
+
+  - key: "autorizacao_trabalho_brasil"
+    patterns: ["autorizado a trabalhar", "cidadania brasileira"]
+    answer: "Sim, legalmente autorizado(a) a trabalhar no Brasil."

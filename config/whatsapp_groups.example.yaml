@@ -1,0 +1,19 @@
+# ==============================================================================
+# WHATSAPP GROUPS (EXEMPLO) — Copie para config/whatsapp_groups.yaml
+#
+# Modos suportados por grupo:
+#   - "jobs_only": grupo focado só em divulgação de vagas
+#   - "forum":     grupo com bate-papo + vagas misturadas (usa filtro + Gemini AI)
+# ==============================================================================
+
+enabled: false
+max_messages_per_group: 25
+
+groups:
+  - name: "Nome Exato do Grupo de Vagas"
+    mode: "jobs_only"
+    track_hint: "backend"
+
+  - name: "Nome Exato do Grupo Fórum"
+    mode: "forum"
+    track_hint: "data"

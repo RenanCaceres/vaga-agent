@@ -1,0 +1,119 @@
+from pathlib import Path
+
+from vaga_agent.collectors.whatsapp_groups import looks_like_whatsapp_job, parse_whatsapp_job_message
+from vaga_agent.config import load_settings
+from vaga_agent.matcher import JobMatcher
+from vaga_agent.models import ApplyChannel, JobPosting, JobStatus
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _make_settings(tmp_path: Path):
+    s = load_settings(ROOT)
+    s.llm_provider = "offline"
+    s.data_dir = tmp_path / "data"
+    s.resumes_dir = tmp_path / "resumes"
+    s.ensure_directories()
+    return s
+
+
+def test_brazil_only_rejects_international_english_jobs(tmp_path: Path):
+    matcher = JobMatcher(_make_settings(tmp_path))
+
+    intl_jobs = [
+        JobPosting(
+            external_id="intl_1",
+            source="linkedin_posts",
+            title="WE ARE HIRING: DATA ANALYST INTERNS (PAID)",
+            company="Analytics Career Connection",
+            location="Remote - United States",
+            url="https://www.linkedin.com/posts/intl-1",
+            description="Paid remote Data Analyst internship in the USA! SQL, Python, Power BI. Apply at jobs@uscorp.com",
+            track_hint="data",
+        ),
+        JobPosting(
+            external_id="intl_2",
+            source="linkedin_posts",
+            title="Junior Backend Developer (Node.js / Python)",
+            company="EuroTech",
+            location="Remote - Europe (EU only)",
+            url="https://www.linkedin.com/posts/intl-2",
+            description="Looking for a junior Node.js and PostgreSQL developer based in Germany or EU.",
+            track_hint="backend",
+        ),
+        JobPosting(
+            external_id="intl_3",
+            source="linkedin_posts",
+            title="5 Fresh Graduate Jobs & Remote Tech Internships",
+            company="Jansoft Global",
+            location="Remote",
+            url="https://www.linkedin.com/posts/intl-3",
+            description="Hiring fresh graduates for Python and SQL remote roles. Send CV to hr@global.io",
+            track_hint="backend",
+        ),
+    ]
+
+    for jp in intl_jobs:
+        ev, status = matcher.evaluate(jp)
+        assert status == JobStatus.REJECTED, f"International job '{jp.title}' must be rejected!"
+        assert "Brasil" in ev.reason
+
+
+def test_brazil_only_keeps_portuguese_and_brazil_jobs(tmp_path: Path):
+    matcher = JobMatcher(_make_settings(tmp_path))
+    br_job = JobPosting(
+        external_id="br_1",
+        source="linkedin_posts",
+        title="Estágio Back-end Node.js / Python (100% Remoto)",
+        company="StartupBR",
+        location="Remoto - Brasil",
+        url="https://www.linkedin.com/posts/br-1",
+        description="Vaga de estágio remoto no Brasil para atuar com Node.js, Python, PostgreSQL e Docker. Envie currículo para talentos@startupbr.com.br",
+        track_hint="backend",
+    )
+    ev, status = matcher.evaluate(br_job)
+    assert status == JobStatus.READY_TO_APPLY
+    assert ev.eligible is True
+
+
+def test_whatsapp_forum_distinguishes_chat_from_real_job():
+    # Casual chat & questions -> ignored
+    ok, _ = looks_like_whatsapp_job("Bom dia pessoal! Tudo bem por aí?", mode="forum")
+    assert ok is False
+
+    ok, _ = looks_like_whatsapp_job("Pessoal, alguém sabe se vale a pena estudar PostgreSQL ou MySQL primeiro para estágio?", mode="forum")
+    assert ok is False
+
+    # Job seeker asking for a job -> ignored!
+    ok, _ = looks_like_whatsapp_job(
+        "Olá pessoal, estou procurando estágio em Back-end Node.js ou Dados SQL, segue meu currículo no LinkedIn!",
+        mode="forum",
+    )
+    assert ok is False
+
+    # Actual job announcement posted inside a forum group -> ACCEPTED & parsed!
+    real_post = (
+        "🔥 Galera, abriu vaga de Estágio em Análise de Dados e IA aqui no meu time!\n"
+        "Modelo: 100% Remoto (Brasil)\n"
+        "Requisitos: SQL, Python, Power BI (diferencial: LLMs / automação)\n"
+        "Bolsa-auxílio: R$ 1.500 + benefícios.\n"
+        "Interessados enviar currículo para rh@dadosbrasil.com.br com assunto: Estágio Dados & IA"
+    )
+    jp = parse_whatsapp_job_message("Comunidade Dev PR", real_post, mode="forum", track_hint="data")
+    assert jp is not None
+    assert jp.source == "whatsapp:Comunidade Dev PR"
+    assert jp.recruiter_email == "rh@dadosbrasil.com.br"
+    assert jp.requested_email_subject == "Estágio Dados & IA"
+    assert jp.apply_channel == ApplyChannel.EMAIL
+
+
+def test_whatsapp_jobs_only_extracts_gupy_link():
+    msg = (
+        "Vaga de Estágio em Desenvolvimento Back-end (Node.js / PostgreSQL) — 100% Remoto!\n"
+        "Inscreva-se pela Gupy: https://techbr.gupy.io/jobs/9988776"
+    )
+    jp = parse_whatsapp_job_message("Vagas TI Brasil", msg, mode="jobs_only", track_hint="backend")
+    assert jp is not None
+    assert jp.apply_url == "https://techbr.gupy.io/jobs/9988776"
+    assert jp.apply_channel == ApplyChannel.EXTERNAL_LINK

@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8" />
+<style>
+  body { font-family: "Segoe UI", Arial, sans-serif; color: #1e293b; background: #f8fafc; margin: 0; padding: 20px; }
+  .container { max-width: 780px; margin: 0 auto; background: #ffffff; border-radius: 10px; border: 1px solid #e2e8f0; overflow: hidden; }
+  .header { background: #1e3a8a; color: #ffffff; padding: 20px 24px; }
+  .header h1 { margin: 0 0 4px 0; font-size: 20px; }
+  .header p { margin: 0; font-size: 13px; opacity: 0.9; }
+  .stats { display: flex; gap: 10px; padding: 16px 24px; background: #f1f5f9; border-bottom: 1px solid #e2e8f0; }
+  .stat { flex: 1; background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px; text-align: center; }
+  .stat .num { font-size: 22px; font-weight: 700; color: #1e3a8a; }
+  .stat .lbl { font-size: 11px; color: #64748b; text-transform: uppercase; }
+  .section { padding: 18px 24px; border-bottom: 1px solid #e2e8f0; }
+  .section:last-child { border-bottom: none; }
+  .section h2 { font-size: 15px; margin: 0 0 12px 0; color: #0f172a; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #e2e8f0; vertical-align: top; }
+  th { background: #f8fafc; color: #475569; font-weight: 600; font-size: 12px; }
+  .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  .b-applied { background: #dcfce7; color: #166534; }
+  .b-pj { background: #fef3c7; color: #92400e; }
+  .b-human { background: #fee2e2; color: #991b1b; }
+  .b-qa { background: #e0e7ff; color: #3730a3; }
+  .b-dry { background: #e2e8f0; color: #334155; }
+  a { color: #2563eb; text-decoration: none; }
+  .empty { color: #64748b; font-size: 13px; font-style: italic; }
+</style>
+</head>
+<body>
+<div class="container">
+  <div class="header">
+    <h1>Relatório Diário — Vaga-Agent (24/7)</h1>
+    <p>Data: {{ report_date }} · Modo: {{ mode_label }}</p>
+  </div>
+
+  <div class="stats">
+    <div class="stat"><div class="num">{{ applied_jobs | length }}</div><div class="lbl">Aplicadas</div></div>
+    <div class="stat"><div class="num">{{ pj_jobs | length }}</div><div class="lbl">PJ p/ Revisão</div></div>
+    <div class="stat"><div class="num">{{ human_jobs | length }}</div><div class="lbl">Ação Humana</div></div>
+    <div class="stat"><div class="num">{{ qa_jobs | length }}</div><div class="lbl">Perguntas Q&amp;A</div></div>
+    <div class="stat"><div class="num">{{ total_discovered }}</div><div class="lbl">Descobertas</div></div>
+  </div>
+
+  <div class="section">
+    <h2>✅ Vagas Aplicadas Hoje (Estágio &amp; Júnior CLT)</h2>
+    {% if applied_jobs %}
+    <table>
+      <thead><tr><th>Vaga / Empresa</th><th>Trilha &amp; Match</th><th>Canal</th><th>Currículo &amp; Link</th></tr></thead>
+      <tbody>
+        {% for j in applied_jobs %}
+        <tr>
+          <td><strong>{{ j.title }}</strong><br><small>{{ j.company }} · {{ j.contract_type }} · {{ j.work_mode }}</small></td>
+          <td>{{ j.track | upper }}<br><span class="badge {{ 'b-dry' if j.status == 'SIMULADO_DRY_RUN' else 'b-applied' }}">{{ j.match_score }}% · {{ j.status }}</span></td>
+          <td>{{ j.apply_channel }}<br><small>{{ j.recruiter_email or j.source }}</small></td>
+          <td>
+            <a href="{{ j.url }}">Abrir vaga</a>
+            {% if j.resume_pdf_path %}<br><small>PDF: {{ j.resume_pdf_name }}</small>{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="empty">Nenhuma candidatura finalizada hoje.</p>
+    {% endif %}
+  </div>
+
+  <div class="section">
+    <h2>⚠️ Vagas PJ Separadas para Sua Análise Cuidadosa (NÃO aplicadas automaticamente)</h2>
+    {% if pj_jobs %}
+    <table>
+      <thead><tr><th>Vaga / Empresa</th><th>Match</th><th>Motivo / Detalhes</th><th>Link</th></tr></thead>
+      <tbody>
+        {% for j in pj_jobs %}
+        <tr>
+          <td><strong>{{ j.title }}</strong><br><small>{{ j.company }} · {{ j.work_mode }}</small></td>
+          <td><span class="badge b-pj">PJ · {{ j.match_score }}%</span></td>
+          <td>{{ j.match_reason }}{% if j.recruiter_email %}<br><small>E-mail recrutador: {{ j.recruiter_email }}</small>{% endif %}</td>
+          <td>
+            <a href="{{ j.url }}">Analisar vaga</a>
+            {% if j.resume_pdf_name %}<br><small>PDF pronto: {{ j.resume_pdf_name }}</small>{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="empty">Nenhuma vaga PJ relevante encontrada hoje.</p>
+    {% endif %}
+  </div>
+
+  <div class="section">
+    <h2>⏸️ Aguardando Ação Humana (CAPTCHA, Login, Teste Comportamental ou Aprovação)</h2>
+    {% if human_jobs %}
+    <table>
+      <thead><tr><th>Vaga / Empresa</th><th>Status / Motivo</th><th>Link &amp; PDF</th></tr></thead>
+      <tbody>
+        {% for j in human_jobs %}
+        <tr>
+          <td><strong>{{ j.title }}</strong><br><small>{{ j.company }} · {{ j.match_score }}%</small></td>
+          <td><span class="badge b-human">{{ j.status }}</span><br><small>{{ j.notes }}</small></td>
+          <td>
+            <a href="{{ j.url }}">Concluir manualmente</a>
+            {% if j.resume_pdf_name %}<br><small>PDF pronto: {{ j.resume_pdf_name }}</small>{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="empty">Nenhuma vaga pausada aguardando intervenção.</p>
+    {% endif %}
+  </div>
+
+  <div class="section">
+    <h2>❓ Perguntas Inéditas de Formulário (Responda o e-mail específico para o agente retomar)</h2>
+    {% if qa_jobs %}
+    <table>
+      <thead><tr><th>ID</th><th>Vaga</th><th>Pergunta Pendente</th></tr></thead>
+      <tbody>
+        {% for q in qa_jobs %}
+        <tr>
+          <td><span class="badge b-qa">#Q{{ q.id }}</span></td>
+          <td><strong>{{ q.job_title }}</strong><br><small>{{ q.company }}</small></td>
+          <td>{{ q.question_text }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="empty">Nenhuma pergunta pendente no momento.</p>
+    {% endif %}
+  </div>
+</div>
+</body>
+</html>

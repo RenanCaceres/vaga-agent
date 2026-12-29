@@ -1,0 +1,16 @@
+.git
+.venv
+.env
+.env.*
+!.env.example
+__pycache__
+*.pyc
+.pytest_cache
+data
+generated_resumes
+samples
+browser_profile
+screenshots
+config/master_profile.yaml
+config/qa_bank.yaml
+config/whatsapp_groups.yaml

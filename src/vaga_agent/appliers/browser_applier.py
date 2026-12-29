@@ -1,0 +1,582 @@
+from __future__ import annotations
+
+import logging
+import re
+from difflib import SequenceMatcher
+from pathlib import Path
+from typing import Any
+
+from ..browser_lock import BROWSER_PROFILE_LOCK
+from ..config import Settings
+from ..database import Database
+from ..email_service import EmailService
+from ..models import ContractType, JobStatus, WorkMode
+from ..qa_manager import QAManager
+from ..telegram_service import TelegramService
+
+logger = logging.getLogger(__name__)
+
+# Real security/anti-bot gates ONLY: if ANY appear, immediately PAUSE — NEVER bypass!
+CAPTCHA_AND_GATE_SIGNALS = (
+    "recaptcha",
+    "hcaptcha",
+    "cf-turnstile",
+    "challenges.cloudflare.com",
+    "verify you are human",
+    "verifique se você é humano",
+    "não sou um robô",
+    "i'm not a robot",
+)
+
+LOGIN_WALL_SIGNALS = (
+    "faça login para continuar",
+    "sign in to apply",
+    "entre na sua conta",
+    "digite sua senha",
+    "autenticação em dois fatores",
+    "two-factor authentication",
+    "acesse sua conta gupy",
+)
+
+# Active test screens (e.g., Gupy unlocked tests AFTER registration):
+# The agent STOPS immediately so Renan receives the official email and completes tests personally!
+ACTIVE_TEST_SCREEN_SIGNALS = (
+    "iniciar teste",
+    "começar teste",
+    "responder teste",
+    "questão 1 de",
+    "tempo restante para responder",
+    "iniciar mapeamento",
+    "iniciar prova",
+)
+
+GUPY_SUCCESS_SIGNALS = (
+    "candidatura enviada",
+    "você se candidatou",
+    "você já se candidatou",
+    "acompanhar candidatura",
+    "cadastro concluído",
+    "inscrição realizada com sucesso",
+    "obrigado por se candidatar",
+)
+
+
+def detect_human_gate(page_text: str, page_html: str) -> str | None:
+    low_html = (page_html or "").lower()
+    low_text = (page_text or "").lower()
+    for sig in CAPTCHA_AND_GATE_SIGNALS:
+        if sig in low_html or sig in low_text:
+            return f"Detectado CAPTCHA / desafio anti-bot ({sig}). Pausado sem burlar."
+    for sig in LOGIN_WALL_SIGNALS:
+        if sig in low_text:
+            return f"Portal exige login/2FA manual ({sig}). Abra o noVNC para autenticar sua sessão."
+    return None
+
+
+def detect_active_test_screen(page_text: str) -> str | None:
+    """Detects when a portal actually starts an interactive test (NOT merely listing stages in a job description)."""
+    low_text = (page_text or "").lower()
+    for sig in ACTIVE_TEST_SCREEN_SIGNALS:
+        if sig in low_text:
+            return sig
+    return None
+
+
+class BrowserApplier:
+    """
+    Persistent-profile Chromium worker (Playwright) running on Renan's own Home Server & IP.
+
+    Supports:
+    - Gupy (`*.gupy.io/jobs/...`): registration-only mode! Uses Renan's manually logged-in session
+      (authenticated once via noVNC), clicks "Candidatar-se", attaches tailored PDF, fills additional
+      questions via QAManager (or emails #Q<id> if unknown), submits registration, and STOPS immediately
+      before any test so Gupy emails Renan about pending tests.
+    - Standard external forms (Greenhouse, Lever, Ashby, Tally, Google Forms, Typeform, career sites).
+
+    Strict compliance & safety:
+    - NEVER automates logged-in LinkedIn clicks/applications (protects account).
+    - NEVER bypasses CAPTCHA, Cloudflare Turnstile, 2FA, or expired logins: pauses cleanly + alerts Renan.
+    - NEVER touches/guesses behavioral, logic, cultural-fit, or language tests.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        db: Database,
+        qa_manager: QAManager,
+        email_service: EmailService,
+        telegram_service: TelegramService | None = None,
+    ) -> None:
+        self.settings = settings
+        self.db = db
+        self.qa = qa_manager
+        self.email = email_service
+        self.telegram = telegram_service
+
+    def apply(self, job_row: dict[str, Any]) -> JobStatus:
+        job_id = int(job_row["id"])
+        apply_url = (job_row.get("apply_url") or job_row.get("url") or "").strip()
+        pdf_path_str = (job_row.get("resume_pdf_path") or "").strip()
+
+        # Defense-in-depth: NEVER auto-apply for PJ jobs
+        if job_row.get("contract_type") == ContractType.PJ.value:
+            self.db.update_job_status(
+                job_id,
+                JobStatus.PJ_MANUAL_REVIEW,
+                notes="Bloqueio de segurança: vaga PJ separada para sua análise manual.",
+            )
+            return JobStatus.PJ_MANUAL_REVIEW
+
+        # Protect LinkedIn account: never run automated browser clicks on linkedin.com
+        if "linkedin.com" in apply_url.lower():
+            note = (
+                "Link direto do LinkedIn sem formulário externo ou e-mail de recrutador. "
+                "Currículo PDF sob medida pronto para aplicação segura manual (proteção da conta)."
+            )
+            self.db.update_job_status(job_id, JobStatus.WAITING_HUMAN, notes=note)
+            return JobStatus.WAITING_HUMAN
+
+        if not self.settings.auto_apply_browser and not self.settings.dry_run:
+            self.db.update_job_status(
+                job_id,
+                JobStatus.WAITING_HUMAN,
+                notes=f"AUTO_APPLY_BROWSER=false — currículo pronto ({Path(pdf_path_str).name if pdf_path_str else 'PDF'}) para envio rápido no link.",
+            )
+            return JobStatus.WAITING_HUMAN
+
+        applied_today = self.db.count_applied_today(JobStatus.APPLIED_BROWSER)
+        if applied_today >= self.settings.max_browser_applications_per_day:
+            self.db.update_job_status(
+                job_id,
+                JobStatus.READY_TO_APPLY,
+                notes=f"Limite diário de portais ({self.settings.max_browser_applications_per_day}) atingido.",
+            )
+            return JobStatus.READY_TO_APPLY
+
+        if self.settings.dry_run and not self.settings.auto_apply_browser:
+            self.db.update_job_status(
+                job_id,
+                JobStatus.SIMULATED_DRY_RUN,
+                notes=f"[DRY_RUN] Preencheria formulário em {apply_url} com {Path(pdf_path_str).name if pdf_path_str else 'PDF'}",
+                mark_applied=True,
+            )
+            return JobStatus.SIMULATED_DRY_RUN
+
+        try:
+            from playwright.sync_api import sync_playwright  # type: ignore
+        except ImportError:
+            self.db.update_job_status(
+                job_id,
+                JobStatus.WAITING_HUMAN,
+                notes="Playwright não instalado neste ambiente (use Docker). Currículo PDF pronto para envio manual.",
+            )
+            return JobStatus.WAITING_HUMAN
+
+        return self._run_playwright_fill(sync_playwright, job_row, apply_url, pdf_path_str)
+
+    def _run_playwright_fill(
+        self,
+        sync_playwright: Any,
+        job_row: dict[str, Any],
+        apply_url: str,
+        pdf_path_str: str,
+    ) -> JobStatus:
+        job_id = int(job_row["id"])
+        contract = self._parse_contract(job_row.get("contract_type"))
+        work_mode = self._parse_work_mode(job_row.get("work_mode"))
+        self.settings.browser_profile_dir.mkdir(parents=True, exist_ok=True)
+        is_gupy = ".gupy.io" in apply_url.lower()
+
+        try:
+            with BROWSER_PROFILE_LOCK:
+                with sync_playwright() as p:
+                    context = p.chromium.launch_persistent_context(
+                        user_data_dir=str(self.settings.browser_profile_dir),
+                        headless=self.settings.browser_headless,
+                        viewport={"width": 1366, "height": 860},
+                        locale="pt-BR",
+                    )
+                    page = context.new_page()
+                    page.set_default_timeout(20000)
+                    page.goto(apply_url, wait_until="domcontentloaded")
+                    page.wait_for_timeout(2200)
+
+                    if is_gupy:
+                        status = self._run_gupy_registration(page, job_row, apply_url, pdf_path_str, contract, work_mode)
+                    else:
+                        status = self._run_generic_form(page, job_row, apply_url, pdf_path_str, contract, work_mode)
+
+                    context.close()
+                    return status
+
+        except Exception as exc:
+            logger.exception("BrowserApplier error on job #%d", job_id)
+            self.db.update_job_status(job_id, JobStatus.WAITING_HUMAN, notes=f"Erro ao abrir portal: {exc}")
+            return JobStatus.WAITING_HUMAN
+
+    def _run_gupy_registration(
+        self,
+        page: Any,
+        job_row: dict[str, Any],
+        apply_url: str,
+        pdf_path_str: str,
+        contract: ContractType,
+        work_mode: WorkMode,
+    ) -> JobStatus:
+        """
+        Gupy registration-only flow:
+        Clicks 'Candidatar-se para a vaga', uploads tailored PDF, fills additional questions,
+        submits registration, and STOPS right before any tests (so Gupy notifies Renan by email).
+        """
+        job_id = int(job_row["id"])
+        page_text = page.inner_text("body") if page.locator("body").count() else ""
+        page_html = page.content()
+
+        gate = detect_human_gate(page_text, page_html)
+        if gate:
+            return self._pause_for_human(page, job_row, apply_url, gate, pdf_path_str)
+
+        low_text = page_text.lower()
+        if any(sig in low_text for sig in ("você já se candidatou", "acompanhar candidatura")):
+            self.db.update_job_status(
+                job_id,
+                JobStatus.APPLIED_BROWSER,
+                notes="Candidatura já registrada na Gupy (verifique seu e-mail para eventuais testes).",
+                mark_applied=True,
+            )
+            return JobStatus.APPLIED_BROWSER
+
+        # Step 1: Click Gupy apply CTA on job landing page
+        apply_cta = page.locator(
+            'button:has-text("Candidatar-se para a vaga"), a:has-text("Candidatar-se para a vaga"), '
+            'button:has-text("Candidatar-se"), a:has-text("Candidatar-se")'
+        )
+        if apply_cta.count() > 0 and apply_cta.first.is_visible():
+            apply_cta.first.click()
+            page.wait_for_timeout(2500)
+
+        # Step 2: Walk through registration steps (Cadastro / Currículo / Perguntas adicionais), max 5 steps
+        for step_num in range(1, 6):
+            body_text = page.inner_text("body") if page.locator("body").count() else ""
+            body_html = page.content()
+
+            gate = detect_human_gate(body_text, body_html)
+            if gate:
+                return self._pause_for_human(page, job_row, apply_url, gate, pdf_path_str)
+
+            # Check if registration succeeded OR Gupy moved to tests -> STOP immediately and celebrate!
+            low_body = body_text.lower()
+            test_hit = detect_active_test_screen(body_text)
+            if any(sig in low_body for sig in GUPY_SUCCESS_SIGNALS) or test_hit:
+                note = (
+                    "Candidatura registrada na Gupy! "
+                    + (
+                        f"Etapa seguinte possui teste ({test_hit}) — parado com segurança; confira seu e-mail da Gupy para fazer o teste."
+                        if test_hit
+                        else "Se houver testes adicionais, a Gupy enviará notificação no seu e-mail."
+                    )
+                )
+                self.db.update_job_status(job_id, JobStatus.APPLIED_BROWSER, notes=note, mark_applied=True)
+                if self.telegram:
+                    self.telegram.send_text(
+                        f"✅ Candidatura registrada na Gupy: {job_row['title']} ({job_row['company']})\n"
+                        f"📩 Fique de olho no seu e-mail para eventuais testes pendentes.\nLink: {apply_url}"
+                    )
+                return JobStatus.APPLIED_BROWSER
+
+            # Upload tailored resume PDF if resume upload input is visible
+            self._upload_pdf_if_present(page, job_id, pdf_path_str)
+
+            # Fill inputs, textareas and selects with QAManager
+            missing = self._fill_visible_fields(page, job_id, contract, work_mode)
+            if missing:
+                return self._pause_for_unknown_question(job_row, apply_url, missing[0])
+
+            # Check for finalization vs next-step button
+            final_btn = page.locator(
+                'button:has-text("Finalizar candidatura"), button:has-text("Enviar candidatura"), '
+                'button:has-text("Concluir cadastro"), button:has-text("Salvar e continuar"), '
+                'button:has-text("Continuar"), button[type="submit"]'
+            )
+            if final_btn.count() == 0 or not final_btn.first.is_visible():
+                break
+
+            btn_label = (final_btn.first.inner_text() or "").strip()
+            if self.settings.dry_run:
+                shot = self.settings.screenshots_dir / f"job_{job_id}_gupy_dryrun.png"
+                page.screenshot(path=str(shot), full_page=False)
+                self.db.update_job_status(
+                    job_id,
+                    JobStatus.SIMULATED_DRY_RUN,
+                    notes=f"[DRY_RUN Gupy] Pronto no passo {step_num} (botão '{btn_label}', screenshot: {shot.name}).",
+                    mark_applied=True,
+                )
+                return JobStatus.SIMULATED_DRY_RUN
+
+            final_btn.first.click()
+            page.wait_for_timeout(2500)
+
+        # Final post-loop confirmation check
+        end_text = (page.inner_text("body") if page.locator("body").count() else "").lower()
+        if any(sig in end_text for sig in GUPY_SUCCESS_SIGNALS) or detect_active_test_screen(end_text):
+            self.db.update_job_status(
+                job_id,
+                JobStatus.APPLIED_BROWSER,
+                notes="Candidatura registrada na Gupy! Confira seu e-mail para eventuais testes.",
+                mark_applied=True,
+            )
+            return JobStatus.APPLIED_BROWSER
+
+        return self._pause_for_human(
+            page,
+            job_row,
+            apply_url,
+            "A etapa da Gupy pediu interação extra (ex.: campo customizado ou validação). Abra no noVNC para concluir.",
+            pdf_path_str,
+        )
+
+    def _run_generic_form(
+        self,
+        page: Any,
+        job_row: dict[str, Any],
+        apply_url: str,
+        pdf_path_str: str,
+        contract: ContractType,
+        work_mode: WorkMode,
+    ) -> JobStatus:
+        job_id = int(job_row["id"])
+        page_html = page.content()
+        page_text = page.inner_text("body") if page.locator("body").count() else ""
+
+        gate_reason = detect_human_gate(page_text, page_html)
+        if gate_reason:
+            return self._pause_for_human(page, job_row, apply_url, gate_reason, pdf_path_str)
+
+        test_screen = detect_active_test_screen(page_text)
+        if test_screen:
+            return self._pause_for_human(
+                page,
+                job_row,
+                apply_url,
+                f"Portal iniciou teste interativo ({test_screen}) antes da candidatura. Pausado para você fazer.",
+                pdf_path_str,
+            )
+
+        self._upload_pdf_if_present(page, job_id, pdf_path_str)
+        missing = self._fill_visible_fields(page, job_id, contract, work_mode)
+        if missing:
+            return self._pause_for_unknown_question(job_row, apply_url, missing[0])
+
+        gate_after = detect_human_gate(page.inner_text("body"), page.content())
+        if gate_after:
+            return self._pause_for_human(page, job_row, apply_url, gate_after, pdf_path_str)
+
+        if self.settings.dry_run:
+            shot = self.settings.screenshots_dir / f"job_{job_id}_dryrun.png"
+            page.screenshot(path=str(shot), full_page=False)
+            self.db.update_job_status(
+                job_id,
+                JobStatus.SIMULATED_DRY_RUN,
+                notes=f"[DRY_RUN] Formulário preenchido sem clicar em enviar (screenshot: {shot.name}).",
+                mark_applied=True,
+            )
+            return JobStatus.SIMULATED_DRY_RUN
+
+        submit_btn = page.locator(
+            'button[type="submit"], input[type="submit"], '
+            'button:has-text("Enviar"), button:has-text("Candidatar"), button:has-text("Submit"), button:has-text("Apply")'
+        )
+        if submit_btn.count() > 0 and submit_btn.first.is_visible():
+            submit_btn.first.click()
+            page.wait_for_timeout(2500)
+            self.db.update_job_status(
+                job_id,
+                JobStatus.APPLIED_BROWSER,
+                notes=f"Formulário enviado via Chromium em {apply_url}",
+                mark_applied=True,
+            )
+            return JobStatus.APPLIED_BROWSER
+
+        return self._pause_for_human(
+            page,
+            job_row,
+            apply_url,
+            "Formulário não possui botão de envio padrão identificável; pausado para conclusão manual.",
+            pdf_path_str,
+        )
+
+    def _upload_pdf_if_present(self, page: Any, job_id: int, pdf_path_str: str) -> None:
+        if not pdf_path_str or not Path(pdf_path_str).exists():
+            return
+        file_inputs = page.locator('input[type="file"]')
+        if file_inputs.count() > 0:
+            try:
+                file_inputs.first.set_input_files(pdf_path_str)
+            except Exception as exc:
+                logger.debug("File upload skipped on job #%d: %s", job_id, exc)
+
+    def _fill_visible_fields(
+        self,
+        page: Any,
+        job_id: int,
+        contract: ContractType,
+        work_mode: WorkMode,
+    ) -> list[tuple[str, str]]:
+        missing_questions: list[tuple[str, str]] = []
+
+        # 1. Text / email / tel / url / number / textarea inputs
+        fields = page.locator(
+            'input[type="text"], input[type="email"], input[type="tel"], input[type="url"], input[type="number"], textarea'
+        )
+        for idx in range(min(fields.count(), 40)):
+            el = fields.nth(idx)
+            try:
+                if not el.is_visible() or el.is_disabled():
+                    continue
+                if (el.input_value() or "").strip():
+                    continue
+                label = self._resolve_field_label(page, el)
+                if not label:
+                    continue
+                is_required = el.get_attribute("required") is not None or el.get_attribute("aria-required") == "true" or "*" in label
+                answer = self.qa.lookup_answer(label, contract_type=contract, work_mode=work_mode)
+                if answer:
+                    if (el.get_attribute("type") or "").lower() == "number":
+                        digits = re.sub(r"[^\d]", "", answer)
+                        answer = digits or answer
+                    el.fill(answer)
+                elif is_required:
+                    selector_hint = el.get_attribute("name") or el.get_attribute("id") or f"field_{idx}"
+                    missing_questions.append((label, selector_hint))
+            except Exception as exc:
+                logger.debug("Skipping field %d on job #%d: %s", idx, job_id, exc)
+
+        # 2. Native <select> dropdowns
+        selects = page.locator("select")
+        for idx in range(min(selects.count(), 20)):
+            sel = selects.nth(idx)
+            try:
+                if not sel.is_visible() or sel.is_disabled():
+                    continue
+                if (sel.input_value() or "").strip():
+                    continue
+                label = self._resolve_field_label(page, sel)
+                if not label:
+                    continue
+                is_required = sel.get_attribute("required") is not None or sel.get_attribute("aria-required") == "true" or "*" in label
+                answer = self.qa.lookup_answer(label, contract_type=contract, work_mode=work_mode)
+                if answer:
+                    options = sel.locator("option")
+                    best_val = None
+                    best_score = 0.0
+                    ans_low = answer.lower()
+                    for oi in range(options.count()):
+                        opt = options.nth(oi)
+                        opt_text = (opt.inner_text() or "").strip().lower()
+                        opt_val = opt.get_attribute("value") or ""
+                        if not opt_val:
+                            continue
+                        if opt_text in ans_low or ans_low in opt_text:
+                            score = 0.95
+                        else:
+                            score = SequenceMatcher(None, ans_low, opt_text).ratio()
+                        if score > best_score:
+                            best_score = score
+                            best_val = opt_val
+                    if best_val and best_score >= 0.55:
+                        sel.select_option(best_val)
+                    elif is_required:
+                        missing_questions.append((label, sel.get_attribute("name") or f"select_{idx}"))
+                elif is_required:
+                    missing_questions.append((label, sel.get_attribute("name") or f"select_{idx}"))
+            except Exception as exc:
+                logger.debug("Skipping select %d on job #%d: %s", idx, job_id, exc)
+
+        return missing_questions
+
+    def _pause_for_unknown_question(
+        self,
+        job_row: dict[str, Any],
+        apply_url: str,
+        question_pair: tuple[str, str],
+    ) -> JobStatus:
+        job_id = int(job_row["id"])
+        q_text, selector = question_pair
+        qid = self.qa.register_unknown_question(job_id, q_text, selector)
+        if not self.settings.dry_run:
+            self.email.send_pending_question_email(
+                question_id=qid,
+                job_title=job_row["title"],
+                company=job_row["company"],
+                job_url=apply_url,
+                question_text=q_text,
+            )
+            self.db.mark_question_emailed(qid)
+        if self.telegram:
+            self.telegram.send_text(
+                f"❓ Nova pergunta (#Q{qid}) em {job_row['title']} ({job_row['company']}):\n"
+                f"{q_text}\n\nResponda o e-mail [VAGA-AGENT #Q{qid}] para o agente memorizar e continuar!"
+            )
+        return JobStatus.WAITING_QA
+
+    def _pause_for_human(
+        self,
+        page: Any,
+        job_row: dict[str, Any],
+        apply_url: str,
+        reason: str,
+        pdf_path_str: str,
+    ) -> JobStatus:
+        job_id = int(job_row["id"])
+        try:
+            shot = self.settings.screenshots_dir / f"job_{job_id}_gate.png"
+            page.screenshot(path=str(shot), full_page=False)
+        except Exception:
+            pass
+        self.db.update_job_status(job_id, JobStatus.WAITING_HUMAN, notes=reason)
+        self._notify_human_pause(job_row, apply_url, reason, pdf_path_str)
+        return JobStatus.WAITING_HUMAN
+
+    def _resolve_field_label(self, page: Any, el: Any) -> str:
+        aria = (el.get_attribute("aria-label") or "").strip()
+        if aria:
+            return aria
+        placeholder = (el.get_attribute("placeholder") or "").strip()
+        el_id = (el.get_attribute("id") or "").strip()
+        if el_id:
+            lbl = page.locator(f'label[for="{el_id}"]')
+            if lbl.count() > 0:
+                txt = (lbl.first.inner_text() or "").strip()
+                if txt:
+                    return txt
+        name = (el.get_attribute("name") or "").strip()
+        return placeholder or name
+
+    def _notify_human_pause(self, job_row: dict[str, Any], apply_url: str, reason: str, pdf_path: str) -> None:
+        if not self.settings.dry_run:
+            self.email.send_human_action_alert(
+                job_title=job_row["title"],
+                company=job_row["company"],
+                job_url=apply_url,
+                reason=reason,
+                pdf_path=pdf_path,
+            )
+        if self.telegram:
+            self.telegram.send_text(
+                f"⏸️ Ação humana necessária: {job_row['title']} ({job_row['company']})\n"
+                f"Motivo: {reason}\nLink: {apply_url}\nnoVNC: {self.settings.novnc_public_url}"
+            )
+
+    @staticmethod
+    def _parse_contract(raw: str | None) -> ContractType:
+        for c in ContractType:
+            if c.value == raw:
+                return c
+        return ContractType.UNKNOWN
+
+    @staticmethod
+    def _parse_work_mode(raw: str | None) -> WorkMode:
+        for w in WorkMode:
+            if w.value == raw:
+                return w
+        return WorkMode.UNKNOWN

@@ -1,0 +1,18 @@
+# Core
+pydantic>=2.7,<3.0
+pyyaml>=6.0.1
+jinja2>=3.1.4
+httpx>=0.27.0
+python-dotenv>=1.0.1
+apscheduler>=3.10.4
+beautifulsoup4>=4.12.3
+lxml>=5.2.0
+
+# Browser automation (Docker / Playwright Chromium)
+playwright>=1.48.0
+
+# Fast HTML -> ATS PDF rendering (Chromium headless also supported as fallback)
+weasyprint>=62.0
+
+# Testing
+pytest>=8.3.0

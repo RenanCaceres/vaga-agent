@@ -1,0 +1,32 @@
+# Segredos, credenciais e dados pessoais (NUNCA subir para o GitHub!)
+.env
+.env.*
+!.env.example
+
+# Perfis pessoais reais (no Git sobem apenas os arquivos *.example.yaml)
+config/master_profile.yaml
+config/qa_bank.yaml
+config/whatsapp_groups.yaml
+
+# Banco de dados, sessões do navegador, currículos e amostras pessoais
+data/
+generated_resumes/
+samples/
+browser_profile/
+screenshots/
+*.db
+*.db-wal
+*.db-shm
+
+# Python & editor swap files
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+*.swp
+*.swo
+.*.sw*
+*~
