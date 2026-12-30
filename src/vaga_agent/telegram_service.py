@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import re
 from typing import Any
@@ -132,7 +133,12 @@ class TelegramService:
         question_text: str,
         options: list[str] | None = None,
     ) -> int | None:
-        """Sends an interactive Q&A prompt on Telegram and returns its message_id for swipe-to-reply matching."""
+        """
+        Sends an interactive Q&A prompt on Telegram with:
+        - 1-click inline option buttons when the form field has concise choices (e.g. Sim / Não)
+        - A `💬 Responder` inline button that opens Telegram's native ForceReply input box
+          linked directly to this `#Q<id>` question!
+        """
         lines = [
             f"❓ Pergunta personalizada (#Q{question_id})",
             f"📌 Vaga: {job_title} — {company}",
@@ -145,12 +151,26 @@ class TelegramService:
         lines.extend(
             [
                 "",
-                f"💬 Responda esta mensagem aqui no Telegram (ou digite `#Q{question_id} sua resposta`) "
-                "que eu salvo no banco de dados para futuras vagas iguais e já continuo a candidatura!",
+                "👇 Toque em uma opção ou clique em 💬 Responder para responder direto aqui no Telegram "
+                "(eu memorizo no banco de dados e continuo a candidatura automaticamente!)",
                 f"🔗 {job_url}",
             ]
         )
-        return self.send_text_with_id("\n".join(lines))
+
+        rows: list[list[dict[str, str]]] = []
+        clean_opts = [o.strip() for o in (options or []) if o and o.strip()]
+        if 2 <= len(clean_opts) <= 6 and all(len(o) <= 32 for o in clean_opts):
+            row: list[dict[str, str]] = []
+            for idx, opt in enumerate(clean_opts):
+                row.append({"text": opt, "callback_data": f"qa_opt:{question_id}:{idx}"})
+                if len(row) == 2:
+                    rows.append(row)
+                    row = []
+            if row:
+                rows.append(row)
+        rows.append([{"text": "💬 Responder", "callback_data": f"qa_reply:{question_id}"}])
+
+        return self.send_text_with_id("\n".join(lines), reply_markup={"inline_keyboard": rows})
 
     def poll_qa_replies(
         self,
@@ -208,10 +228,12 @@ class TelegramService:
             if uid > max_uid:
                 max_uid = uid
 
-            # 1. Inline button click (`✅ Deu certo` / `❌ Não deu certo`)
+            # 1. Inline button click (`✅ Deu certo` / `❌ Não deu certo` / `💬 Responder` / 1-click option)
             cb = upd.get("callback_query")
             if isinstance(cb, dict):
-                self._handle_callback_query(cb, expected_chat_id, db)
+                cb_res = self._handle_callback_query(cb, expected_chat_id, db, qa=qa)
+                if cb_res:
+                    resolved.append(cb_res)
                 continue
 
             # 2. User text message
@@ -270,25 +292,91 @@ class TelegramService:
 
         return resolved
 
-    def _handle_callback_query(self, cb: dict[str, Any], expected_chat_id: str, db: Database) -> None:
+    def _handle_callback_query(
+        self,
+        cb: dict[str, Any],
+        expected_chat_id: str,
+        db: Database,
+        qa: QAManager | None = None,
+    ) -> dict[str, Any] | None:
         cb_id = str(cb.get("id") or "")
         msg = cb.get("message") or {}
         chat_id = str((msg.get("chat") or {}).get("id") or "").strip()
         if chat_id != expected_chat_id:
-            return
+            return None
 
         data = str(cb.get("data") or "").strip()
         orig_mid = int(msg.get("message_id") or 0)
+
+        if data.startswith("qa_reply:"):
+            try:
+                qid = int(data.split(":", 1)[1])
+            except ValueError:
+                return None
+            pq = db.get_pending_question(qid)
+            if not pq or pq.get("status") != "OPEN":
+                self._answer_callback_query(cb_id, "Essa pergunta já foi respondida!")
+                if orig_mid:
+                    self._clear_inline_keyboard(orig_mid)
+                return None
+            self._answer_callback_query(cb_id, f"Digite sua resposta para #Q{qid}")
+            prompt_mid = self.send_text_with_id(
+                f"✍️ Digite sua resposta para #Q{qid}:\n{pq['question_text']}",
+                reply_to_message_id=orig_mid or None,
+                reply_markup={
+                    "force_reply": True,
+                    "selective": True,
+                    "input_field_placeholder": f"Resposta para #Q{qid}...",
+                },
+            )
+            if prompt_mid:
+                db.set_question_telegram_message_id(qid, prompt_mid)
+            return None
+
+        if data.startswith("qa_opt:") and qa is not None:
+            parts = data.split(":")
+            if len(parts) != 3:
+                return None
+            try:
+                qid, opt_idx = int(parts[1]), int(parts[2])
+            except ValueError:
+                return None
+            pq = db.get_pending_question(qid)
+            if not pq or pq.get("status") != "OPEN":
+                self._answer_callback_query(cb_id, "Essa pergunta já foi respondida!")
+                if orig_mid:
+                    self._clear_inline_keyboard(orig_mid)
+                return None
+            try:
+                opts = json.loads(pq.get("options_json") or "[]")
+            except json.JSONDecodeError:
+                opts = []
+            if not (0 <= opt_idx < len(opts)):
+                return None
+            chosen = str(opts[opt_idx]).strip()
+            res = qa.apply_direct_answer(qid, chosen)
+            self._answer_callback_query(cb_id, f"✅ Salvo: {chosen[:40]}")
+            if orig_mid:
+                self._clear_inline_keyboard(orig_mid)
+            if res:
+                self.send_text_with_id(
+                    f"✅ Resposta salva no banco de dados para #Q{qid}!\n"
+                    f"📝 Pergunta: {res['question_text'][:100]}\n"
+                    f"💾 Resposta memorizada: {res['answer']}\n\n"
+                    "🚀 Retomando sua candidatura automaticamente agora!",
+                    reply_to_message_id=orig_mid or None,
+                )
+            return res
 
         if data.startswith("human_ok:"):
             try:
                 job_id = int(data.split(":", 1)[1])
             except ValueError:
-                return
+                return None
             job = db.get_job(job_id)
             if not job:
                 self._answer_callback_query(cb_id, "Vaga não encontrada.")
-                return
+                return None
             db.update_job_status(
                 job_id,
                 JobStatus.APPLIED_BROWSER,
@@ -304,15 +392,17 @@ class TelegramService:
                 "📊 Ela já entrou para a lista de vagas enviadas no seu relatório diário.",
                 reply_to_message_id=orig_mid or None,
             )
-        elif data.startswith("human_fail:"):
+            return None
+
+        if data.startswith("human_fail:"):
             try:
                 job_id = int(data.split(":", 1)[1])
             except ValueError:
-                return
+                return None
             job = db.get_job(job_id)
             if not job:
                 self._answer_callback_query(cb_id, "Vaga não encontrada.")
-                return
+                return None
             fid = db.create_human_feedback(
                 job_id,
                 "FAILED_AWAITING_REASON",
@@ -324,11 +414,19 @@ class TelegramService:
             prompt_mid = self.send_text_with_id(
                 f"📝 Beleza! Me justifique rapidinho por que a vaga #{job_id} ({job['title']}) não deu certo (#F{fid}):\n"
                 "Ex.: \"vaga presencial no RJ\", \"não achou o botão Candidatar-me\", \"vaga encerrada\", \"site pago\"...\n\n"
-                f"💬 Responda esta mensagem aqui (ou digite `#F{fid} motivo`) que eu vou analisar se foi erro meu e já aplicar melhoria automática!",
+                "👇 Só digitar abaixo e enviar que eu analiso se foi erro meu e já aplico melhoria automática!",
                 reply_to_message_id=orig_mid or None,
+                reply_markup={
+                    "force_reply": True,
+                    "selective": True,
+                    "input_field_placeholder": f"Por que a vaga #{job_id} não deu certo? (#F{fid})",
+                },
             )
             if prompt_mid:
                 db.set_feedback_prompt_msg_id(fid, prompt_mid)
+            return None
+
+        return None
 
     def _process_feedback_justification(
         self,

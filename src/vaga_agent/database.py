@@ -378,6 +378,19 @@ class Database:
                 (int(telegram_message_id), question_id),
             )
 
+    def get_pending_question(self, question_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT pq.*, j.title AS job_title, j.company AS company
+                FROM pending_questions pq
+                JOIN jobs j ON j.id = pq.job_id
+                WHERE pq.id = ?
+                """,
+                (question_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
     def find_open_question_by_telegram_message_id(self, telegram_message_id: int) -> PendingQuestion | None:
         with self._connect() as conn:
             r = conn.execute(

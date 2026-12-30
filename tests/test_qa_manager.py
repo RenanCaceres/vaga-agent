@@ -110,9 +110,31 @@ def test_telegram_interactive_qa_swipe_reply_memorizes_and_unlocks_multiple_jobs
     assert mid3 == q3 and ans3 == "Intermediário"
 
     # Remote /pausar and /retomar commands toggle MANUAL_CONTROL.lock cleanly
-    tg.send_text_with_id = lambda text, reply_to_message_id=None: 1  # type: ignore[method-assign]
+    sent_payloads: list[tuple[str, dict | None]] = []
+    tg.send_text_with_id = lambda text, reply_to_message_id=None, reply_markup=None: (sent_payloads.append((text, reply_markup)), len(sent_payloads) + 500)[1]  # type: ignore[method-assign]
+    tg._answer_callback_query = lambda cb_id, text="": None  # type: ignore[method-assign]
+    tg._clear_inline_keyboard = lambda mid: None  # type: ignore[method-assign]
     assert is_manual_control_active(s.data_dir) is False
     tg._handle_command("/pausar", db, None)
     assert is_manual_control_active(s.data_dir) is True
     tg._handle_command("/retomar", db, None)
     assert is_manual_control_active(s.data_dir) is False
+
+    # Clicking "💬 Responder" (`qa_reply:<qid>`) opens Telegram native ForceReply linked to #Q<qid>!
+    tg._handle_callback_query(
+        {"id": "cb_rep", "data": f"qa_reply:{q3}", "message": {"message_id": 700, "chat": {"id": 123456}}},
+        "123456",
+        db,
+        qa=qa,
+    )
+    assert any(rm and rm.get("force_reply") is True for _, rm in sent_payloads)
+
+    # Clicking 1-click option button (`qa_opt:<qid>:1`) immediately saves to SQLite & resolves the question!
+    res_opt = tg._handle_callback_query(
+        {"id": "cb_opt", "data": f"qa_opt:{q3}:1", "message": {"message_id": 700, "chat": {"id": 123456}}},
+        "123456",
+        db,
+        qa=qa,
+    )
+    assert res_opt is not None and res_opt["answer"] == "Intermediário"
+    assert qa.lookup_answer("Qual seu nível em TypeScript?") == "Intermediário"
