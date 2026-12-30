@@ -68,13 +68,26 @@ def test_infojobs_rj_presencial_rejected_by_url_and_live_page_revalidation(tmp_p
     local_st, _ = matcher.check_live_page_disqualification(local_text, "https://empresa.gupy.io/jobs/1", "Estágio Back-end")
     assert local_st is None
 
-    # 4. Expired Indeed banner ("Essa vaga expirou no Indeed") -> rejected automatically when page loads without CAPTCHA
+    # 4. Expired Indeed banner ("Essa vaga expirou no Indeed") & InHire 404 ("Opa, parece que o link que você acessou não é válido!")
     exp_st, _ = matcher.check_live_page_disqualification(
         "Essa vaga expirou no Indeed\nPossíveis motivos: a empresa não está aceitando inscrições",
         "https://br.indeed.com/viewjob?jk=9bb618e1b4af1065",
         "Desenvolvedor Fullstack Backend",
     )
     assert exp_st == JobStatus.REJECTED
+
+    inhire_404_st, _ = matcher.check_live_page_disqualification(
+        "404\nOpa, parece que o link que você acessou não é válido!\nIr para página inicial",
+        "https://db1.inhire.app/vagas/880681cc/desenvolvedor-java-junior",
+        "[Remoto] Dev java junior - DB1",
+    )
+    assert inhire_404_st == JobStatus.REJECTED
+
+    # Passive Turnstile <script> in <head> on a 404 page is NOT a visible challenge, while an actual .cf-turnstile widget IS!
+    from vaga_agent.appliers.browser_applier import detect_human_gate
+
+    assert detect_human_gate("404 Opa", '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script>') is None
+    assert detect_human_gate("Checking", '<div class="cf-turnstile"></div>') is not None
 
 
 def test_telegram_human_buttons_ok_enters_report_and_fail_triggers_self_improvement(tmp_path: Path):

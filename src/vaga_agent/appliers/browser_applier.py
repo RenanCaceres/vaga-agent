@@ -31,9 +31,13 @@ CAPTCHA_TEXT_SIGNALS = (
 CAPTCHA_HTML_WIDGET_SIGNALS = (
     "recaptcha/api2/anchor",
     "recaptcha/api2/bframe",
-    "hcaptcha.com/1/api.js",
-    "challenges.cloudflare.com/turnstile",
-    "cf-turnstile",
+    "hcaptcha.com/captcha",
+    "challenges.cloudflare.com/cdn-cgi/challenge-platform",
+    "id=\"challenge-running\"",
+    "id='challenge-running'",
+    "id=\"cf-challenge-running\"",
+    "class=\"cf-turnstile\"",
+    "class='cf-turnstile'",
     "class=\"g-recaptcha\"",
     "class='g-recaptcha'",
 )
@@ -91,6 +95,8 @@ def detect_human_gate(page_text: str, page_html: str, page_url: str = "") -> str
     for sig in CAPTCHA_HTML_WIDGET_SIGNALS:
         if sig in low_html:
             return f"Detectado CAPTCHA / desafio anti-bot ({sig}). Pausado sem burlar."
+    if re.search(r"<iframe[^>]+(?:challenges\.cloudflare\.com|hcaptcha\.com|recaptcha/api2)", low_html):
+        return "Detectado CAPTCHA / desafio anti-bot (iframe ativo). Pausado sem burlar."
     for frag in LOGIN_WALL_URL_FRAGMENTS:
         if frag in low_url:
             return f"Portal exige login/sessão Gupy ativa ({frag}). Rode `browser-login --url https://softexpert.gupy.io/candidates/signin` no noVNC."
@@ -243,7 +249,13 @@ class BrowserApplier:
                     )
                     page = context.new_page()
                     page.set_default_timeout(30000)
-                    page.goto(apply_url, wait_until="domcontentloaded", timeout=35000)
+                    nav_resp = page.goto(apply_url, wait_until="domcontentloaded", timeout=35000)
+                    if nav_resp is not None and nav_resp.status in (404, 410):
+                        reason_404 = f"Link da vaga retornou HTTP {nav_resp.status} (página/vaga não existe mais)."
+                        logger.info("Job #%d disqualified by HTTP %d at %s", job_id, nav_resp.status, apply_url)
+                        self.db.update_job_status(job_id, JobStatus.REJECTED, notes=reason_404)
+                        context.close()
+                        return JobStatus.REJECTED
                     if is_gupy:
                         self._wait_for_gupy_hydration(page, timeout_ms=35000)
                     else:

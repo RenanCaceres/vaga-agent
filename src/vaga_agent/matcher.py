@@ -100,10 +100,18 @@ CLOSED_JOB_PAGE_SIGNALS = (
     "não está aceitando inscrições",
     "não aceita mais candidaturas",
     "vaga não encontrada",
+    "oportunidade não encontrada",
+    "vaga não existe",
     "página não encontrada",
+    "não encontramos a página",
+    "link que você acessou não é válido",
+    "o link que você acessou não é válido",
+    "link inválido",
     "esta oportunidade foi encerrada",
     "no longer accepting applications",
     "this job has expired",
+    "job not found",
+    "page not found",
 )
 
 BRAZIL_SIGNAL_PATTERN = re.compile(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+from datetime import datetime, timedelta, timezone
 
 import httpx
 
@@ -92,7 +93,16 @@ class GitHubVagasCollector(BaseCollector):
                     if resp.status_code != 200:
                         logger.warning("GitHub %s/%s returned %d", owner, repo, resp.status_code)
                         continue
+                    cutoff = datetime.now(timezone.utc) - timedelta(days=30)
                     for issue in resp.json():
+                        created_raw = str(issue.get("created_at") or "")
+                        if created_raw:
+                            try:
+                                created_dt = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
+                                if created_dt < cutoff:
+                                    continue
+                            except ValueError:
+                                pass
                         jp = parse_github_issue(issue, f"{owner}/{repo}", track_hint)
                         if jp:
                             postings.append(jp)
