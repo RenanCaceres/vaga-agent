@@ -159,31 +159,36 @@
     const recruiterEmails = [];
 
     if (host.includes("linkedin.com")) {
-      // Strictly passive read of the job/post currently open in the user's browser tab
-      const titleEl = document.querySelector(
+      // Strictly passive read of ONLY the right-hand job detail pane (NEVER the left search sidebar or top filter bar!)
+      const detailPane =
+        document.querySelector(".jobs-search__job-details--wrapper") ||
+        document.querySelector(".jobs-search__job-details--container") ||
+        document.querySelector(".scaffold-layout__detail") ||
+        document.querySelector(".jobs-details__main-content") ||
+        document.querySelector("#job-details")?.closest("section, article, div[class*='detail']") ||
+        document.querySelector(".feed-shared-update-v2") ||
+        document.querySelector(".jobs-description");
+
+      const scope = detailPane || document;
+      const titleEl = scope.querySelector(
         ".job-details-jobs-unified-top-card__job-title h1, " +
           ".job-details-jobs-unified-top-card__job-title, " +
           ".jobs-unified-top-card__job-title, " +
-          ".t-24.job-details-jobs-unified-top-card__job-title, " +
-          "main h1"
+          "h1, h2"
       );
-      const compEl = document.querySelector(
+      const compEl = scope.querySelector(
         ".job-details-jobs-unified-top-card__company-name, " +
           ".jobs-unified-top-card__company-name, " +
           ".update-components-actor__name"
       );
-      const descEl = document.querySelector(
-        ".jobs-search__job-details--container, " +
-          ".jobs-details__main-content, " +
-          ".jobs-description, " +
-          ".feed-shared-update-v2, " +
-          "main"
-      );
-      title = (titleEl?.innerText || document.title || "").trim().slice(0, 140);
+      const rawDocTitle = (document.title || "").replace(/\s*\|\s*LinkedIn\s*$/i, "").trim();
+      title = (titleEl?.innerText || rawDocTitle).split("\n")[0].trim().slice(0, 140);
       company = (compEl?.innerText || "").trim().split("\n")[0].slice(0, 90);
-      pageText = (descEl?.innerText || document.body?.innerText || "").slice(0, 6500);
+      pageText = (detailPane?.innerText || document.querySelector("#job-details")?.innerText || "").slice(0, 6500);
+      if (!pageText) {
+        pageText = (document.body?.innerText || "").slice(0, 4000);
+      }
 
-      const scope = descEl || document;
       scope.querySelectorAll("a[href]").forEach((a) => {
         const href = a.href || "";
         if (!href) return;

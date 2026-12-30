@@ -809,13 +809,38 @@ class JobMatcher:
         return False
 
     def _detect_work_mode(self, text: str) -> WorkMode:
-        # Check Hybrid BEFORE Remote so "híbrido (parte remoto)" is classified strictly as Hybrid!
-        if HYBRID_PATTERN.search(text):
-            return WorkMode.HYBRID
-        if REMOTE_PATTERN.search(text):
-            return WorkMode.REMOTE
-        if ONSITE_PATTERN.search(text):
-            return WorkMode.ONSITE
+        # Remove UI filter-bar artifacts where all 3 modes sit together (e.g., LinkedIn "Presencial Híbrido Remoto")
+        cleaned = re.sub(
+            r"(?:presencial|h[ií]brid[oa]|remot[oa])[\s,/|•·\-]{1,6}(?:presencial|h[ií]brid[oa]|remot[oa])[\s,/|•·\-]{1,6}(?:presencial|h[ií]brid[oa]|remot[oa])",
+            " ",
+            text or "",
+            flags=re.IGNORECASE,
+        )
+        # 1. Explicit labeled field wins (e.g., "Tipo de vaga: Presencial", "Modelo de trabalho: Remoto", "Londrina (Presencial)")
+        explicit_m = re.search(
+            r"(?:tipo\s+de\s+vaga|modelo(?:\s+de\s+trabalho)?|modalidade)\s*[:\-]\s*(presencial|on[\s\-]?site|h[ií]brid[oa]|hybrid|remot[oa]|remote|home\s*office)\b"
+            r"|\(\s*(presencial|h[ií]brid[oa]|remot[oa]|remote|hybrid|on[\s\-]?site)\s*\)",
+            cleaned[:3000],
+            flags=re.IGNORECASE,
+        )
+        if explicit_m:
+            val = (explicit_m.group(1) or explicit_m.group(2) or "").lower()
+            if HYBRID_PATTERN.search(val):
+                return WorkMode.HYBRID
+            if REMOTE_PATTERN.search(val):
+                return WorkMode.REMOTE
+            if ONSITE_PATTERN.search(val):
+                return WorkMode.ONSITE
+
+        # 2. Check job header (first 500 chars) BEFORE company boilerplate / sidebar footer!
+        for chunk in (cleaned[:500], cleaned):
+            # Check Hybrid BEFORE Remote so "híbrido (parte remoto)" is classified strictly as Hybrid!
+            if HYBRID_PATTERN.search(chunk):
+                return WorkMode.HYBRID
+            if REMOTE_PATTERN.search(chunk):
+                return WorkMode.REMOTE
+            if ONSITE_PATTERN.search(chunk):
+                return WorkMode.ONSITE
         return WorkMode.UNKNOWN
 
     def _pick_track(self, norm_text: str, hint: str) -> tuple[str, int, list[str]]:

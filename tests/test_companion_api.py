@@ -96,6 +96,24 @@ def test_companion_analyze_proceeds_on_eligible_and_confirms_on_ineligible(tmp_p
     assert li_gupy["mode"] == "backstage_gupy"
     assert li_gupy["backstage_url"] == "https://techbr.gupy.io/jobs/777888"
 
+    # 5. LinkedIn Presencial job in Londrina with "Presencial / Híbrido / Remoto" filter bar or global footer -> Presencial!
+    amcor = svc.analyze(
+        {
+            "url": "https://www.linkedin.com/jobs/view/999/",
+            "title": "Estagiário(a) de TI",
+            "company": "Amcor",
+            "page_text": (
+                "Presencial Híbrido Remoto\n"
+                "Estagiário(a) de TI\nAmcor · Londrina, Paraná, Brasil (Presencial)\n"
+                "Local: Londrina\nTipo de vaga: Presencial\n"
+                "Suporte de TI, SQL, Python, automação e dados.\n"
+                "About Amcor: global company with hybrid and remote teams worldwide."
+            ),
+        }
+    )
+    assert amcor["work_mode"] == "Presencial"
+    assert amcor["decision"] == "proceed"
+
 
 def test_companion_backstage_prepare_autofill_and_mark_applied(tmp_path: Path):
     orch = _StubOrch(tmp_path)
