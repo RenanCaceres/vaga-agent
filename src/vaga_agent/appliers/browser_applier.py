@@ -6,7 +6,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
-from ..browser_lock import BROWSER_PROFILE_LOCK, is_manual_control_active
+from ..browser_lock import BROWSER_PROFILE_LOCK, clear_stale_chromium_locks, is_manual_control_active
 from ..config import Settings
 from ..database import Database
 from ..email_service import EmailService
@@ -240,6 +240,7 @@ class BrowserApplier:
 
         try:
             with BROWSER_PROFILE_LOCK:
+                clear_stale_chromium_locks(self.settings.browser_profile_dir)
                 with sync_playwright() as p:
                     context = p.chromium.launch_persistent_context(
                         user_data_dir=str(self.settings.browser_profile_dir),

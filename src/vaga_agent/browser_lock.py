@@ -28,3 +28,39 @@ def set_manual_control(data_dir: Path, active: bool, reason: str = "manual noVNC
     elif lock_file.exists():
         lock_file.unlink()
     return lock_file
+
+
+def has_live_chromium_process() -> bool:
+    """Checks Linux /proc to see if any real Chromium/Chrome process is currently alive."""
+    proc = Path("/proc")
+    if not proc.exists():
+        return False
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            cmd = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "ignore").lower()
+            if ("chromium" in cmd or "chrome" in cmd) and "python" not in cmd:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def clear_stale_chromium_locks(profile_dir: Path) -> bool:
+    """
+    Removes leftover SingletonLock/Socket/Cookie symlinks left behind when a Docker container
+    is recreated or killed mid-session, ONLY when no live Chromium process is running.
+    """
+    if has_live_chromium_process():
+        return False
+    removed = False
+    for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        p = profile_dir / name
+        if p.exists() or p.is_symlink():
+            try:
+                p.unlink()
+                removed = True
+            except OSError:
+                pass
+    return removed

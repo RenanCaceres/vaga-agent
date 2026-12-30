@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Clean any stale Chromium Singleton* locks left behind by a previous container restart/recreate
+rm -f /app/browser_profile/SingletonLock /app/browser_profile/SingletonSocket /app/browser_profile/SingletonCookie 2>/dev/null || true
+
 if [ "${ENABLE_NOVNC:-false}" = "true" ]; then
   echo "[vaga-agent] Starting Xvfb + Fluxbox + x11vnc + noVNC on port ${NOVNC_PORT:-6080}..."
   Xvfb :99 -screen 0 1366x860x24 -ac +extension GLX +render -noreset >/tmp/xvfb.log 2>&1 &
