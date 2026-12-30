@@ -1302,118 +1302,133 @@ class BrowserApplier:
                 logger.debug("Skipping checkbox group %s on job #%d: %s", gkey, job_id, exc)
 
         # 4. Custom React comboboxes / dropdowns (MUI, Chakra, react-dropdown-select on InHire/Gupy/etc.)
-        combos = page.locator(
-            '[role="combobox"], button[aria-haspopup="listbox"], .react-dropdown-select, [aria-label="Dropdown select"]'
-        )
+        # Run up to 2 passes so cascading dependent dropdowns (e.g. Country -> Brasil unlocking City dropdown!)
+        # are filled in the very same cycle!
         combo_changed = False
-        for idx in range(min(combos.count(), 25)):
-            cb = combos.nth(idx)
-            try:
-                if not cb.is_visible() or cb.is_disabled():
-                    continue
-                cur_txt = (cb.inner_text() or cb.get_attribute("value") or "").strip()
-                low_cur = cur_txt.lower()
-                # Skip phone country-code DDI dropdowns (+55 / BR+) or already-selected real values
-                if any(tok in cur_txt for tok in ("+55", "BR+")) or cb.locator('input[name="phoneCountry"]').count() > 0:
-                    continue
-                is_placeholder_cur = (
-                    not low_cur
-                    or low_cur.startswith(("selecione", "escolha", "select"))
-                )
-                if cur_txt and not is_placeholder_cur:
-                    continue
-
-                label = self._resolve_field_label(page, cb)
-                if not label or label.lower() == "dropdown select":
-                    # For `.react-dropdown-select` whose aria-label is generic "Dropdown select", inspect sibling/parent label or placeholder!
-                    label = clean_question_label(
-                        cb.evaluate(
-                            """e => {
-                                const clean = (s) => (s || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim();
-                                let cur = e.parentElement;
-                                for (let d = 0; d < 4 && cur && cur !== document.body; d++) {
-                                    const lbl = cur.querySelector('label, legend, p, span');
-                                    if (lbl && !e.contains(lbl) && clean(lbl.innerText).length >= 3) return clean(lbl.innerText);
-                                    cur = cur.parentElement;
-                                }
-                                const inp = e.querySelector('input[name]');
-                                if (inp && inp.name) return inp.name;
-                                return clean(e.innerText);
-                            }"""
-                        )
-                        or cur_txt
+        for _combo_pass in range(2):
+            pass_changed = False
+            combos = page.locator(
+                '[role="combobox"], button[aria-haspopup="listbox"], .react-dropdown-select, [aria-label="Dropdown select"]'
+            )
+            for idx in range(min(combos.count(), 25)):
+                cb = combos.nth(idx)
+                try:
+                    if not cb.is_visible() or cb.is_disabled():
+                        continue
+                    cur_txt = (cb.inner_text() or cb.get_attribute("value") or "").strip()
+                    low_cur = cur_txt.lower()
+                    # Skip phone country-code DDI dropdowns (+55 / BR+) or already-selected real values
+                    if any(tok in cur_txt for tok in ("+55", "BR+")) or cb.locator('input[name="phoneCountry"]').count() > 0:
+                        continue
+                    is_placeholder_cur = (
+                        not low_cur
+                        or low_cur.startswith(("selecione", "escolha", "select", "informe", "digite", "choose"))
                     )
-                if not label:
-                    continue
-                low_lbl = label.lower()
-                if any(skip in low_lbl for skip in ("código do país", "country code", "ddi", "idioma da página", "phonecountry")):
-                    continue
+                    if cur_txt and not is_placeholder_cur:
+                        continue
 
-                is_optional = "opcional" in low_lbl or "optional" in low_lbl
-                is_required = (is_gupy and not is_optional) or "*" in label or cb.get_attribute("aria-required") == "true"
-
-                # Open dropdown briefly to inspect available options (and filter via search input if present!)
-                cb.scroll_into_view_if_needed(timeout=3000)
-                cb.click(timeout=3000)
-                page.wait_for_timeout(450)
-
-                # First try looking up the answer using the label (so searchable 200+ item lists like Country can filter!)
-                pre_answer = self.qa.lookup_answer(label, contract_type=contract, work_mode=work_mode)
-                search_inp = page.locator(
-                    '.react-dropdown-select-dropdown input[type="text"]:visible, '
-                    '[role="list"] input[type="text"]:visible, '
-                    '[role="listbox"] input[type="text"]:visible'
-                )
-                if pre_answer and search_inp.count() > 0:
-                    try:
-                        search_inp.first.fill(pre_answer[:40])
-                        page.wait_for_timeout(400)
-                    except Exception:
-                        pass
-
-                opts = page.locator('[role="option"]:visible, [role="listbox"] li:visible, .react-dropdown-select-item:visible')
-                opt_labels: list[str] = []
-                if opts.count() > 0:
-                    try:
-                        raw_texts = opts.evaluate_all(
-                            "els => els.slice(0, 300).map(e => (e.innerText || e.getAttribute('aria-label') || '').trim())"
+                    label = self._resolve_field_label(page, cb)
+                    if not label or label.lower() == "dropdown select":
+                        # For `.react-dropdown-select` whose aria-label is generic "Dropdown select", inspect sibling/parent label or placeholder!
+                        label = clean_question_label(
+                            cb.evaluate(
+                                """e => {
+                                    const clean = (s) => (s || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim();
+                                    let cur = e.parentElement;
+                                    for (let d = 0; d < 4 && cur && cur !== document.body; d++) {
+                                        const lbl = cur.querySelector('label, legend, p, span');
+                                        if (lbl && !e.contains(lbl) && clean(lbl.innerText).length >= 3) return clean(lbl.innerText);
+                                        cur = cur.parentElement;
+                                    }
+                                    const inp = e.querySelector('input[name]');
+                                    if (inp && inp.name) return inp.name;
+                                    return clean(e.innerText);
+                                }"""
+                            )
+                            or cur_txt
                         )
-                        for ot in raw_texts:
-                            if ot and ot not in opt_labels:
-                                opt_labels.append(ot)
-                    except Exception:
-                        for oi in range(min(opts.count(), 40)):
-                            ot = (opts.nth(oi).inner_text() or "").strip()
-                            if ot and ot not in opt_labels:
-                                opt_labels.append(ot)
+                    if not label:
+                        continue
+                    low_lbl = label.lower()
+                    if any(skip in low_lbl for skip in ("código do país", "country code", "ddi", "idioma da página", "phonecountry")):
+                        continue
 
-                answer = pre_answer or self.qa.lookup_answer(label, contract_type=contract, work_mode=work_mode, options=opt_labels[:30])
-                clicked = False
-                if answer and opt_labels:
-                    matched_idx = match_options_from_answer(answer, opt_labels, allow_multiple=False)
-                    if matched_idx:
-                        target_txt = opt_labels[matched_idx[0]]
+                    is_optional = "opcional" in low_lbl or "optional" in low_lbl
+                    is_required = (is_gupy and not is_optional) or "*" in label or cb.get_attribute("aria-required") == "true"
+
+                    # Open dropdown briefly to inspect available options (and filter via search input if present!)
+                    cb.scroll_into_view_if_needed(timeout=3000)
+                    cb.click(timeout=3000)
+                    page.wait_for_timeout(450)
+
+                    # First try looking up the answer using the label (so searchable 200+ item lists like Country/City can filter!)
+                    pre_answer = self.qa.lookup_answer(label, contract_type=contract, work_mode=work_mode)
+                    search_inp = page.locator(
+                        '.react-dropdown-select-dropdown input[type="text"]:visible, '
+                        '[role="list"] input[type="text"]:visible, '
+                        '[role="listbox"] input[type="text"]:visible'
+                    )
+                    if pre_answer and search_inp.count() > 0:
                         try:
-                            opts.nth(matched_idx[0]).scroll_into_view_if_needed(timeout=2000)
-                            opts.nth(matched_idx[0]).click(timeout=2500)
-                            page.wait_for_timeout(400)
-                            clicked = True
-                            combo_changed = True
+                            # For city dropdowns (e.g. "Cornélio Procópio - PR"), search just the base city name so ", PR" / "(PR)" formats match too!
+                            search_query = pre_answer
+                            if any(k in low_lbl for k in ("cidade", "município", "city", "district")):
+                                search_query = re.split(r"\s*[-,/]\s*", pre_answer)[0].strip() or pre_answer
+                            search_inp.first.fill(search_query[:40])
+                            page.wait_for_timeout(600)
+                        except Exception:
+                            pass
+
+                    opts = page.locator('[role="option"]:visible, [role="listbox"] li:visible, .react-dropdown-select-item:visible')
+                    opt_labels: list[str] = []
+                    if opts.count() > 0:
+                        try:
+                            raw_texts = opts.evaluate_all(
+                                "els => els.slice(0, 300).map(e => (e.innerText || e.getAttribute('aria-label') || '').trim())"
+                            )
+                            for ot in raw_texts:
+                                if ot and ot not in opt_labels:
+                                    opt_labels.append(ot)
                         except Exception:
                             for oi in range(min(opts.count(), 40)):
-                                if (opts.nth(oi).inner_text() or "").strip() == target_txt:
-                                    opts.nth(oi).click(timeout=2500)
-                                    page.wait_for_timeout(400)
-                                    clicked = True
-                                    combo_changed = True
-                                    break
+                                ot = (opts.nth(oi).inner_text() or "").strip()
+                                if ot and ot not in opt_labels:
+                                    opt_labels.append(ot)
 
-                if not clicked:
-                    page.keyboard.press("Escape")
-                    if is_required:
-                        missing_questions.append((label, f"combobox_{idx}", opt_labels[:20]))
-            except Exception as exc:
-                logger.debug("Skipping combobox %d on job #%d: %s", idx, job_id, exc)
+                    answer = pre_answer or self.qa.lookup_answer(label, contract_type=contract, work_mode=work_mode, options=opt_labels[:30])
+                    clicked = False
+                    if answer and opt_labels:
+                        matched_idx = match_options_from_answer(answer, opt_labels, allow_multiple=False)
+                        if not matched_idx and any(k in low_lbl for k in ("cidade", "município", "city", "district")):
+                            base_city = re.split(r"\s*[-,/]\s*", answer)[0].strip()
+                            matched_idx = match_options_from_answer(base_city, opt_labels, allow_multiple=False)
+                        if matched_idx:
+                            target_txt = opt_labels[matched_idx[0]]
+                            try:
+                                opts.nth(matched_idx[0]).scroll_into_view_if_needed(timeout=2000)
+                                opts.nth(matched_idx[0]).click(timeout=2500)
+                                page.wait_for_timeout(500)
+                                clicked = True
+                                combo_changed = True
+                                pass_changed = True
+                            except Exception:
+                                for oi in range(min(opts.count(), 40)):
+                                    if (opts.nth(oi).inner_text() or "").strip() == target_txt:
+                                        opts.nth(oi).click(timeout=2500)
+                                        page.wait_for_timeout(500)
+                                        clicked = True
+                                        combo_changed = True
+                                        pass_changed = True
+                                        break
+
+                    if not clicked:
+                        page.keyboard.press("Escape")
+                        if is_required:
+                            missing_questions.append((label, f"combobox_{idx}", opt_labels[:20]))
+                except Exception as exc:
+                    logger.debug("Skipping combobox %d on job #%d: %s", idx, job_id, exc)
+            if not pass_changed:
+                break
 
         # 5. Dependent field re-pass: if selecting a dropdown (e.g. Country -> Brasil on InHire)
         # unlocked a previously disabled text input (e.g. City / District), fill it now!
