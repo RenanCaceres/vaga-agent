@@ -244,4 +244,28 @@ def test_playwright_gupy_variant_a_and_b_checkboxes_and_quoted_textarea_ids(tmp_
         assert page.locator("#additional-question-input-2-option-2").is_checked() is False
         assert page.locator("#additional-question-input-2-option-3").is_checked() is True
 
+        # Test Gupy final optional "Apresente-se!" modal -> clicks #dialog-give-up-personalization-step ("Finalizar candidatura")!
+        modal_html = """<!doctype html><html><body>
+          <button>Salvar e continuar</button>
+          <div role="dialog" data-state="open">
+            <h2>Apresente-se!</h2>
+            <button>Personalizar candidatura</button>
+            <button id="dialog-give-up-personalization-step"
+                    onclick="document.body.innerHTML='<h1>Candidatura enviada com sucesso!</h1>'">
+              Finalizar candidatura
+            </button>
+          </div>
+        </body></html>"""
+        page.set_content(modal_html)
+        from vaga_agent.models import JobPosting, JobStatus
+
+        s.dry_run = False
+        jid, _ = db.upsert_job(
+            JobPosting(external_id="gupy_modal", source="gupy", title="Dev", company="Emp", url="https://emp.gupy.io/jobs/1")
+        )
+        jrow = db.get_job(jid)
+        assert jrow is not None
+        final_st = applier._run_gupy_registration(page, jrow, jrow["url"], "", ContractType.JUNIOR_CLT, WorkMode.REMOTE)
+        assert final_st == JobStatus.APPLIED_BROWSER
+
         browser.close()

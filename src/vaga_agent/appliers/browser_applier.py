@@ -489,43 +489,56 @@ class BrowserApplier:
             if missing:
                 return self._pause_for_unknown_question(job_row, apply_url, missing[0])
 
-            # Check for finalization vs next-step button (including Gupy's "Responder agora" interstitial!)
-            # Prefer a visible button inside an active Gupy dialog if one is open, NEVER click give-up button!
-            btn_selector = (
-                'button:has-text("Responder agora"), a:has-text("Responder agora"), '
-                'button:has-text("Finalizar candidatura"):not(#dialog-give-up-personalization-step), '
-                'button:has-text("Enviar candidatura"), '
-                'button:has-text("Enviar respostas"), button:has-text("Confirmar e enviar"), '
-                'button:has-text("Concluir cadastro"), button:has-text("Salvar e continuar"), '
-                'button:has-text("Salvar e avançar"), button:has-text("Próxima etapa"), '
-                'button:has-text("Próxima"), button:has-text("Avançar"), button:has-text("Continuar"), '
-                'button:has-text("Candidatar-se"), button[type="submit"]:not(#button-signin):not(#dialog-give-up-personalization-step)'
-            )
-            dialog_btn = page.locator(
-                '[role="dialog"] button:visible:not(#dialog-give-up-personalization-step), '
-                '[role="alertdialog"] button:visible:not(#dialog-give-up-personalization-step)'
-            )
-            final_btn = page.locator(btn_selector)
+            # Check for finalization vs next-step button:
+            # 1. Gupy's final optional upsell modal ("Apresente-se! Opcional") has
+            #    button#dialog-give-up-personalization-step ("Finalizar candidatura"),
+            #    which skips the optional 3-minute pitch and SUBMITS the application!
             chosen_btn = None
-            if dialog_btn.count() > 0:
-                dialog_priority = ("responder", "continuar", "salvar", "avançar", "confirmar", "enviar")
-                best_rank = 999
-                for di in range(min(dialog_btn.count(), 8)):
-                    dbtn = dialog_btn.nth(di)
-                    try:
-                        if not dbtn.is_visible() or dbtn.is_disabled():
-                            continue
-                        dtxt = (dbtn.inner_text() or "").strip().lower()
-                        if any(bad in dtxt for bad in ("desistir", "cancelar", "sair", "fechar", "voltar")):
-                            continue
-                        for r_idx, kw in enumerate(dialog_priority):
-                            if kw in dtxt and r_idx < best_rank:
-                                best_rank = r_idx
-                                chosen_btn = dbtn
-                                break
-                    except Exception:
-                        continue
+            giveup_opt_btn = page.locator('button#dialog-give-up-personalization-step')
+            if giveup_opt_btn.count() > 0:
+                try:
+                    if giveup_opt_btn.first.is_visible() and not giveup_opt_btn.first.is_disabled():
+                        chosen_btn = giveup_opt_btn.first
+                except Exception:
+                    pass
+
+            # 2. Other active modal dialogs (e.g., Radix/MUI confirmation dialogs)
             if chosen_btn is None:
+                dialog_btn = page.locator(
+                    '[role="dialog"] button:visible, [role="alertdialog"] button:visible'
+                )
+                if dialog_btn.count() > 0:
+                    dialog_priority = ("finalizar candidatura", "responder", "continuar", "salvar", "avançar", "confirmar", "enviar")
+                    best_rank = 999
+                    for di in range(min(dialog_btn.count(), 8)):
+                        dbtn = dialog_btn.nth(di)
+                        try:
+                            if not dbtn.is_visible() or dbtn.is_disabled():
+                                continue
+                            dtxt = (dbtn.inner_text() or "").strip().lower()
+                            if any(bad in dtxt for bad in ("desistir", "cancelar", "sair", "fechar", "voltar")):
+                                continue
+                            for r_idx, kw in enumerate(dialog_priority):
+                                if kw in dtxt and r_idx < best_rank:
+                                    best_rank = r_idx
+                                    chosen_btn = dbtn
+                                    break
+                        except Exception:
+                            continue
+
+            # 3. Standard Gupy step CTA buttons (Responder agora / Finalizar / Salvar e continuar / etc.)
+            if chosen_btn is None:
+                btn_selector = (
+                    'button:has-text("Responder agora"), a:has-text("Responder agora"), '
+                    'button:has-text("Finalizar candidatura"), '
+                    'button:has-text("Enviar candidatura"), '
+                    'button:has-text("Enviar respostas"), button:has-text("Confirmar e enviar"), '
+                    'button:has-text("Concluir cadastro"), button:has-text("Salvar e continuar"), '
+                    'button:has-text("Salvar e avançar"), button:has-text("Próxima etapa"), '
+                    'button:has-text("Próxima"), button:has-text("Avançar"), button:has-text("Continuar"), '
+                    'button:has-text("Candidatar-se"), button[type="submit"]:not(#button-signin)'
+                )
+                final_btn = page.locator(btn_selector)
                 for bi in range(min(final_btn.count(), 10)):
                     cand = final_btn.nth(bi)
                     try:
