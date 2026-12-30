@@ -144,6 +144,21 @@ def test_companion_backstage_prepare_autofill_and_mark_applied(tmp_path: Path):
     assert prep["ok"] is True
     assert prep["profile"]["country"] == "Brasil"
     assert prep["profile"]["salary_brl"] == "R$ 1.000,00"
+    assert prep["profile"]["first_name"] == "Renan"
+    assert prep["profile"]["last_name"] == "Cáceres Anselmo"
+    # Preferred/social name stays blank; Sobrenome returns only last_name
+    ans = svc.answer_fields(
+        {
+            "questions": [
+                {"id": "q1", "label": "Sobrenome *"},
+                {"id": "q2", "label": "Nome de preferência"},
+                {"id": "q3", "label": "Primeiro nome *"},
+            ]
+        }
+    )
+    assert ans["answers"]["q1"] == "Cáceres Anselmo"
+    assert "q2" not in ans["answers"]
+    assert ans["answers"]["q3"] == "Renan"
     pdf_bytes = base64.b64decode(prep["resume"]["pdf_base64"])
     assert pdf_bytes.startswith(b"%PDF")
 

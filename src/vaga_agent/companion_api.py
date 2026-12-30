@@ -288,6 +288,9 @@ class CompanionAPIService:
         mp = self.settings.load_master_profile()
         personal = mp.get("personal", {}) if isinstance(mp, dict) else {}
         full_name = str(personal.get("full_name") or self.qa.lookup_answer("nome completo") or "").strip()
+        name_parts = full_name.split()
+        first_name = name_parts[0] if name_parts else ""
+        last_name = " ".join(name_parts[1:]) if len(name_parts) > 1 else ""
         email = str(personal.get("email") or self.qa.lookup_answer("e-mail") or "").strip()
         phone = str(personal.get("phone") or self.qa.lookup_answer("telefone") or "").strip()
         phone_local = re.sub(r"^\+?55\s*", "", phone).strip()
@@ -305,6 +308,8 @@ class CompanionAPIService:
 
         profile_payload = {
             "full_name": full_name,
+            "first_name": first_name,
+            "last_name": last_name,
             "email": email,
             "phone": phone,
             "phone_local": phone_local,

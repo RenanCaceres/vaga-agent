@@ -349,8 +349,35 @@
       }
       return profile.phone || null;
     }
-    if (low.includes("nome") || low === "name" || low.includes("full name")) {
-      return profile.full_name || null;
+    if (low.includes("nome de preferencia") || low.includes("preferred name") || low.includes("preferred_name") || low.includes("nome social") || low.includes("apelido")) {
+      // Leave optional Preferred/Social Name blank!
+      return null;
+    }
+    const fullName = String(profile.full_name || "").trim();
+    const parts = fullName.split(/\s+/).filter(Boolean);
+    const firstName = profile.first_name || parts[0] || "";
+    const lastName = profile.last_name || (parts.length > 1 ? parts.slice(1).join(" ") : "");
+
+    if (low.includes("sobrenome") || low.includes("last name") || low.includes("last_name") || low.includes("lastname") || low.includes("surname") || low.includes("family name")) {
+      return lastName || null;
+    }
+    if (low.includes("primeiro nome") || low.includes("first name") || low.includes("first_name") || low.includes("firstname") || low.includes("given name")) {
+      return firstName || null;
+    }
+    if (low.includes("nome completo") || low.includes("full name") || low.includes("fullname")) {
+      return fullName || null;
+    }
+    if (low.includes("nome") || low === "name") {
+      // If this form ALSO has a separate Sobrenome / Last Name field (e.g. Greenhouse, Workday, Lever),
+      // put ONLY first name here; otherwise put full name (e.g. InHire)!
+      const hasLastNameSibling = Array.from(document.querySelectorAll('input[type="text"], input:not([type])')).some(
+        (other) => {
+          if (other === el || !isVisible(other)) return false;
+          const ol = normText(`${resolveFieldLabel(other)} ${other.name || ""} ${other.id || ""}`);
+          return ol.includes("sobrenome") || ol.includes("last name") || ol.includes("last_name") || ol.includes("lastname");
+        }
+      );
+      return (hasLastNameSibling ? firstName : fullName) || null;
     }
     if (low.includes("pretensao") || low.includes("bolsa") || low.includes("salario") || low.includes("salary")) {
       return profile.salary_brl || null;
@@ -564,6 +591,16 @@
 
       const label = resolveFieldLabel(el);
       if (!label) return;
+      const lowSkip = normText(`${label} ${el.name || ""} ${el.id || ""}`);
+      if (
+        lowSkip.includes("nome de preferencia") ||
+        lowSkip.includes("preferred name") ||
+        lowSkip.includes("preferred_name") ||
+        lowSkip.includes("nome social") ||
+        lowSkip.includes("apelido")
+      ) {
+        return;
+      }
       const direct = matchDirectProfileValue(label, el, profile);
       if (direct) {
         setNativeValue(el, direct);

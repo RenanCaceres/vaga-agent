@@ -176,6 +176,20 @@ class QAManager:
             if ratio >= 0.84:
                 return str(row["answer"])
 
+        # 1.5 Split name fields (Greenhouse, Workday, Lever, Ashby: Primeiro Nome / Sobrenome / Nome de preferência)
+        personal_cfg = self.master_profile.get("personal", {}) if isinstance(self.master_profile, dict) else {}
+        full_name_val = str(personal_cfg.get("full_name") or "").strip()
+        if full_name_val:
+            parts = full_name_val.split()
+            first_n = parts[0]
+            last_n = " ".join(parts[1:]) if len(parts) > 1 else ""
+            if any(k in norm for k in ("nome de preferencia", "preferred name", "nome social", "apelido")):
+                return None  # Leave optional preferred/social name blank unless explicitly required/learned
+            if any(k in norm for k in ("sobrenome", "last name", "surname", "family name", "ultimo nome")) and last_n:
+                return last_n
+            if any(k in norm for k in ("primeiro nome", "first name", "given name")):
+                return first_n
+
         # 2. Context-aware salary expectation rule
         if any(k in norm for k in ("pretensao salarial", "expectativa salarial", "bolsa auxilio", "bolsa-auxilio", "valor da bolsa", "salary")):
             salary_cfg = self.qa_bank.get("salary_expectations", {})
