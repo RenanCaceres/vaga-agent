@@ -1267,7 +1267,22 @@ class BrowserApplier:
     ) -> JobStatus:
         job_id = int(job_row["id"])
         q_text, selector, options = question_item
+        from ..qa_manager import normalize_question
+
+        norm_key = normalize_question(q_text)
+        existing_open_qid = self.db.has_open_question_for_key(norm_key, exclude_job_id=job_id)
         qid = self.qa.register_unknown_question(job_id, q_text, selector, options=options)
+
+        # If another job ALREADY has an open Telegram prompt for this EXACT same question,
+        # skip sending a duplicate Telegram message — answering that one #Q unlocks ALL waiting jobs at once!
+        if existing_open_qid is not None:
+            logger.info(
+                "Job #%d waiting on already-open question #Q%d (%s); skipping duplicate Telegram prompt.",
+                job_id,
+                existing_open_qid,
+                q_text[:60],
+            )
+            return JobStatus.WAITING_QA
 
         # Primary interactive channel: Telegram (with swipe-to-reply + stored message_id!)
         if self.telegram and self.telegram.is_configured:

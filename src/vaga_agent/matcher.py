@@ -363,6 +363,13 @@ class JobMatcher:
             if skip_dom.lower() in host:
                 return JobStatus.REJECTED, f"Domínio ignorado por regra aprendida ({skip_dom})."
 
+        # Check live page <h1> title seniority (catches WhatsApp digests whose snippet hid "Sênior"/"Pleno"!)
+        if job_title and SENIOR_PATTERN.search(job_title) and not (INTERN_PATTERN.search(job_title) or JUNIOR_PATTERN.search(job_title)):
+            return (
+                JobStatus.REJECTED,
+                f"Página ao vivo revelou senioridade acima de Estágio/Júnior ({job_title}).",
+            )
+
         # Check exclusive PCD on live page
         if not self.qa_bank.get("candidate_rules", {}).get("is_pcd", False):
             if EXCLUSIVE_PCD_PATTERN.search(f"{job_title}\n{page_text[:1200]}"):

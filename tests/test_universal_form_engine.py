@@ -119,6 +119,32 @@ def test_hardened_login_wall_detection_catches_indeed_auth_without_false_positiv
     ) is None
 
 
+def test_live_page_disqualification_rejects_hidden_senior_title_from_whatsapp_digest(tmp_path: Path):
+    from vaga_agent.matcher import JobMatcher
+    from vaga_agent.models import JobStatus
+
+    s = load_settings(ROOT)
+    s.llm_provider = "offline"
+    db = Database(tmp_path / "live_sr.db")
+    matcher = JobMatcher(s, db=db)
+
+    st, reason = matcher.check_live_page_disqualification(
+        "Analista de Inteligência Artificial Sênior\nRemoto\nCandidatar-se",
+        "https://vetta.gupy.io/jobs/13036140",
+        job_title="Analista de Inteligência Artificial Sênior",
+    )
+    assert st == JobStatus.REJECTED
+    assert "senioridade" in reason.lower()
+
+    # Júnior / Estágio title stays allowed!
+    st_jr, _ = matcher.check_live_page_disqualification(
+        "ANALISTA DEVOPS JÚNIOR\nRemoto\nCandidatar-se",
+        "https://vetta.gupy.io/jobs/13061617",
+        job_title="ANALISTA DEVOPS JÚNIOR",
+    )
+    assert st_jr is None
+
+
 def test_telegram_question_prompt_renders_buttons_up_to_8_options(tmp_path: Path):
     s = load_settings(ROOT)
     s.telegram_bot_token = "fake"

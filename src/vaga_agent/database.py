@@ -345,6 +345,21 @@ class Database:
                 (normalized_key, question_example, answer.strip(), now, now),
             )
 
+    def has_open_question_for_key(self, normalized_key: str, exclude_job_id: int | None = None) -> int | None:
+        """Returns an existing OPEN question id for the same normalized_key (to avoid duplicate Telegram prompts)."""
+        with self._connect() as conn:
+            if exclude_job_id is not None:
+                row = conn.execute(
+                    "SELECT id FROM pending_questions WHERE normalized_key = ? AND status = 'OPEN' AND job_id != ? ORDER BY id ASC LIMIT 1",
+                    (normalized_key, int(exclude_job_id)),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT id FROM pending_questions WHERE normalized_key = ? AND status = 'OPEN' ORDER BY id ASC LIMIT 1",
+                    (normalized_key,),
+                ).fetchone()
+            return int(row["id"]) if row else None
+
     def create_pending_question(
         self,
         job_id: int,
