@@ -38,8 +38,8 @@ JUNIOR_PATTERN = re.compile(r"\b(j[uú]nior|jr\.?|entry[\s\-]level|trainee|inici
 PJ_PATTERN = re.compile(r"\b(pj|pessoa\s+jur[ií]dica|mei|contrata[cç][aã]o\s+pj|regime\s+pj)\b", re.IGNORECASE)
 CLT_PATTERN = re.compile(r"\b(clt|carteira\s+assinada|efetivo)\b", re.IGNORECASE)
 
-REMOTE_PATTERN = re.compile(r"\b(remoto|home\s*office|remote|100%\s*remoto|trabalho\s+remoto)\b", re.IGNORECASE)
-HYBRID_PATTERN = re.compile(r"\b(h[ií]brido|hybrid)\b", re.IGNORECASE)
+REMOTE_PATTERN = re.compile(r"\b(remot[oa]|home\s*office|remote|100%\s*remot[oa]|trabalho\s+remoto)\b", re.IGNORECASE)
+HYBRID_PATTERN = re.compile(r"\b(h[ií]brid[oa]|hybrid)\b", re.IGNORECASE)
 ONSITE_PATTERN = re.compile(r"\b(presencial|on[\s\-]?site|alocado)\b", re.IGNORECASE)
 
 # International / non-Brazil signals -> strictly rejected when only_brazil_jobs=true
