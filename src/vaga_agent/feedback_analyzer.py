@@ -61,6 +61,7 @@ class FeedbackDiagnosis:
     category: str
     summary: str
     improvements_applied: list[str] = field(default_factory=list)
+    discarded: bool = True
 
 
 class FeedbackAnalyzer:
@@ -255,7 +256,6 @@ class FeedbackAnalyzer:
             else "Ocorrência registrada no log de melhorias para refinamento."
         )
 
-        # Persist analysis & mark the failed job as DESCARTADA so it doesn't clutter human queue
         self.db.complete_human_feedback(
             feedback_id=feedback_id,
             user_justification=just,
@@ -264,10 +264,20 @@ class FeedbackAnalyzer:
             diagnosis_summary=summary_str,
             improvement_applied=improvement_str,
         )
+
+        # Decide whether the job itself should be discarded or kept for retry:
+        # Only discard when the job itself is ineligible/unwanted/closed (location, profile, domain, external);
+        # for pure technical glitches (session/button), keep WAITING_HUMAN so the user can retry!
+        should_discard = (
+            not was_agent_error
+            or any(c in categories for c in ("filtro_localizacao", "filtro_perfil", "dominio_problematico"))
+            or external_non_error
+        )
+        new_status = JobStatus.REJECTED if should_discard else JobStatus.WAITING_HUMAN
         self.db.update_job_status(
             job_id,
-            JobStatus.REJECTED,
-            notes=f"Marcada como 'Não deu certo' (#F{feedback_id}): {just[:100]} | Diagnóstico: {summary_str[:120]}",
+            new_status,
+            notes=f"Feedback #{feedback_id}: {just[:100]} | Diagnóstico: {summary_str[:120]}",
         )
 
         return FeedbackDiagnosis(
@@ -277,6 +287,7 @@ class FeedbackAnalyzer:
             category=category_str,
             summary=summary_str,
             improvements_applied=improvements,
+            discarded=should_discard,
         )
 
     def _analyze_with_llm(

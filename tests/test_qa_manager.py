@@ -138,3 +138,10 @@ def test_telegram_interactive_qa_swipe_reply_memorizes_and_unlocks_multiple_jobs
     )
     assert res_opt is not None and res_opt["answer"] == "Intermediário"
     assert qa.lookup_answer("Qual seu nível em TypeScript?") == "Intermediário"
+
+    # Unrelated conversational message (NOT replying to #Q and NOT prefixed with #Q) must NEVER be saved as an answer!
+    q4 = qa.register_unknown_question(j1, "Disciplina *")
+    m_none, a_none = tg._match_reply_to_question("E pq foi descartada?", {}, db)
+    assert m_none is None and a_none == ""
+    assert qa.lookup_answer("Disciplina *") is None
+    assert db.get_pending_question(q4)["status"] == "OPEN"

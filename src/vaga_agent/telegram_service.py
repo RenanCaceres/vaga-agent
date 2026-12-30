@@ -289,16 +289,22 @@ class TelegramService:
             # 2b. Check if this message answers an open `#Q` custom portal question
             qid, clean_answer = self._match_reply_to_question(text, msg, db)
             if qid is None or not clean_answer:
+                # NEVER silently hijack a conversational message (like "E pq foi descartada?") into qa_learned!
                 open_qs = db.list_open_questions()
                 awaiting_fb = db.list_awaiting_feedback()
-                if len(open_qs) > 1 or (open_qs and awaiting_fb):
-                    hints = [f"• #Q{q.id}: {q.question_text[:60]}" for q in open_qs[:5]]
-                    hints += [f"• #F{f['id']} (justificativa): {f['job_title'][:50]}" for f in awaiting_fb[:5]]
-                    self.send_text_with_id(
-                        "Tenho mais de um item aguardando sua resposta — use swipe-to-reply na mensagem específica "
-                        "ou digite `#Q<n> resposta` / `#F<n> justificativa`:\n" + "\n".join(hints),
-                        reply_to_message_id=msg_id,
+                hint_lines = [
+                    "💬 Não salvei essa mensagem como resposta de formulário para evitar gravar algo errado por engano!"
+                ]
+                if open_qs:
+                    hint_lines.append(
+                        "• Para responder uma pergunta aberta, toque no botão 💬 Responder da pergunta (ou digite `#Q<n> resposta`):"
                     )
+                    for q in open_qs[:5]:
+                        hint_lines.append(f"  - #Q{q.id}: {q.question_text[:65]}")
+                if awaiting_fb:
+                    hint_lines.append("• Ou responda à mensagem de justificativa `#F<n>` pendente.")
+                hint_lines.append("• Comandos úteis: /status, /perguntas, /melhorias, /pausar, /retomar")
+                self.send_text_with_id("\n".join(hint_lines), reply_to_message_id=msg_id)
                 continue
 
             res = qa.apply_direct_answer(qid, clean_answer)
@@ -451,6 +457,40 @@ class TelegramService:
                 db.set_feedback_prompt_msg_id(fid, prompt_mid)
             return None
 
+        if data.startswith("job_retry:"):
+            try:
+                job_id = int(data.split(":", 1)[1])
+            except ValueError:
+                return None
+            job = db.get_job(job_id)
+            if job:
+                db.update_job_status(job_id, JobStatus.READY_TO_APPLY, notes="Recolocada na fila via botão 🔁 Tentar novamente no Telegram.")
+                self._answer_callback_query(cb_id, "🔁 Recolocada na fila!")
+                if orig_mid:
+                    self._clear_inline_keyboard(orig_mid)
+                self.send_text_with_id(
+                    f"🔁 Beleza! Vaga #{job_id} ({job['title']}) recolocada na fila para tentar novamente.",
+                    reply_to_message_id=orig_mid or None,
+                )
+            return None
+
+        if data.startswith("job_discard:"):
+            try:
+                job_id = int(data.split(":", 1)[1])
+            except ValueError:
+                return None
+            job = db.get_job(job_id)
+            if job:
+                db.update_job_status(job_id, JobStatus.REJECTED, notes="Descartada manualmente via botão no Telegram.")
+                self._answer_callback_query(cb_id, "🗑️ Vaga descartada.")
+                if orig_mid:
+                    self._clear_inline_keyboard(orig_mid)
+                self.send_text_with_id(
+                    f"🗑️ Vaga #{job_id} ({job['title']}) marcada como DESCARTADA.",
+                    reply_to_message_id=orig_mid or None,
+                )
+            return None
+
         return None
 
     def _process_feedback_justification(
@@ -464,11 +504,16 @@ class TelegramService:
         if not diag:
             return
         err_badge = "SIM — erro do agente identificado" if diag.was_agent_error else "NÃO — causa externa (sem erro do agente)"
+        status_line = (
+            "• Status da vaga: marcada como DESCARTADA (vaga fora do perfil/encerrada)."
+            if diag.discarded
+            else "• Status da vaga: MANTIDA em pausa (a vaga continua válida — escolha abaixo se quer tentar de novo ou descartar)."
+        )
         lines = [
             f"🧠 Diagnóstico do seu feedback (#F{diag.feedback_id} — Vaga #{diag.job_id})",
             f"• Foi erro do agente? {err_badge}",
             f"• Análise: {diag.summary}",
-            "• Status da vaga: marcada como DESCARTADA.",
+            status_line,
         ]
         if diag.improvements_applied:
             lines.append("\n✅ Melhorias aplicadas automaticamente agora:")
@@ -477,7 +522,18 @@ class TelegramService:
         else:
             lines.append("\n📌 Registrado no histórico sem necessidade de alterar regras.")
         lines.append("\n📊 Também vou registrar esse aprendizado no seu relatório diário (e no comando /melhorias)!")
-        self.send_text_with_id("\n".join(lines), reply_to_message_id=reply_to_msg_id)
+
+        reply_markup = None
+        if not diag.discarded:
+            reply_markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "🔁 Tentar aplicar novamente", "callback_data": f"job_retry:{diag.job_id}"},
+                        {"text": "🗑️ Descartar vaga", "callback_data": f"job_discard:{diag.job_id}"},
+                    ]
+                ]
+            }
+        self.send_text_with_id("\n".join(lines), reply_to_message_id=reply_to_msg_id, reply_markup=reply_markup)
 
     def _match_reply_to_feedback(self, text: str, msg: dict[str, Any], db: Database) -> tuple[int | None, str]:
         # 1. Explicit `#F12 motivo` or `F12: motivo`
@@ -485,7 +541,7 @@ class TelegramService:
         if m:
             return int(m.group(1)), m.group(2).strip()
 
-        # 2. Direct swipe-to-reply to the bot's `#F` prompt message
+        # 2. Direct reply (ForceReply or swipe-to-reply) to the bot's `#F` prompt message
         reply_obj = msg.get("reply_to_message")
         if isinstance(reply_obj, dict):
             reply_mid = int(reply_obj.get("message_id") or 0)
@@ -498,19 +554,16 @@ class TelegramService:
             if fm:
                 return int(fm.group(1)), text.strip()
 
-        # 3. Convenience shortcut: if 1 feedback is awaiting reason and 0 open #Q questions
-        awaiting = db.list_awaiting_feedback()
-        open_qs = db.list_open_questions()
-        if len(awaiting) == 1 and len(open_qs) == 0:
-            return int(awaiting[0]["id"]), text.strip()
-
+        # Never blindly capture unrelated conversational text as feedback!
         return None, ""
 
     def _match_reply_to_question(self, text: str, msg: dict[str, Any], db: Database) -> tuple[int | None, str]:
+        # 1. Explicit `#Q12 resposta` or `Q12: resposta`
         m = TAG_Q_PREFIX_RE.match(text)
         if m:
             return int(m.group(1)), m.group(2).strip()
 
+        # 2. Direct reply (ForceReply via "💬 Responder" button or swipe-to-reply) to the `#Q` prompt
         reply_obj = msg.get("reply_to_message")
         if isinstance(reply_obj, dict):
             reply_mid = int(reply_obj.get("message_id") or 0)
@@ -523,11 +576,7 @@ class TelegramService:
             if qm:
                 return int(qm.group(1)), text.strip()
 
-        open_qs = db.list_open_questions()
-        awaiting_fb = db.list_awaiting_feedback()
-        if len(open_qs) == 1 and len(awaiting_fb) == 0:
-            return open_qs[0].id, text.strip()
-
+        # Never blindly capture unrelated conversational text (e.g. "E pq foi descartada?") as a form answer!
         return None, ""
 
     def _handle_command(self, text: str, db: Database, reply_to: int | None) -> None:
