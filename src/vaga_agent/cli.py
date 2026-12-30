@@ -104,6 +104,13 @@ def main() -> None:
         "waha-groups",
         help="Lista os grupos disponíveis na sua sessão WAHA (nome exato e chat_id @g.us) para preencher whatsapp_groups.yaml",
     )
+    apply_p = sub.add_parser(
+        "apply-url",
+        help="Avalia, gera currículo PDF personalizado e tenta candidatar-se a uma URL específica",
+    )
+    apply_p.add_argument("--url", required=True, help="Link direto da vaga (ex.: Gupy, InHire, Greenhouse, Lever)")
+    apply_p.add_argument("--title", default="", help="Título opcional da vaga (se omitido, detecta da página)")
+    apply_p.add_argument("--company", default="", help="Empresa opcional")
     sub.add_parser("status", help="Exibe contagem atual de vagas e perguntas abertas no banco SQLite")
 
     args = parser.parse_args()
@@ -237,6 +244,67 @@ def main() -> None:
         return
 
     orch = VagaOrchestrator(settings)
+
+    if args.command == "apply-url":
+        import hashlib
+        from urllib.parse import urlparse
+        from .models import ApplyChannel, JobStatus
+
+        url = str(args.url).strip()
+        host = (urlparse(url).netloc or "").split(".")[0].replace("-", " ").title() or "Empresa"
+        slug_title = urlparse(url).path.rstrip("/").split("/")[-1].replace("-", " ").title()
+        posting = JobPosting(
+            external_id="manual_" + hashlib.sha256(url.encode("utf-8")).hexdigest()[:16],
+            source="manual_url",
+            title=args.title.strip() or slug_title or f"Vaga em {host}",
+            company=args.company.strip() or host,
+            location="Brasil / Remoto",
+            url=url,
+            apply_url=url,
+            description=f"Vaga enviada manualmente para análise e candidatura: {args.title or slug_title} ({host}) {url}",
+            apply_channel=ApplyChannel.EXTERNAL_LINK,
+        )
+        job_id, is_new = orch.db.upsert_job(posting)
+        ev, status = orch.matcher.evaluate(posting)
+        if status == JobStatus.REJECTED:
+            # Allow manual URL to proceed to live page re-validation unless strictly PJ
+            status = JobStatus.READY_TO_APPLY
+        orch.db.save_evaluation(job_id, ev, status)
+        tailored = orch.tailor.tailor_for_job(posting, ev, job_id=job_id)
+        orch.db.save_resume_artifact(job_id, tailored.pdf_path, tailored.custom_pitch)
+        row = orch.db.get_job(job_id)
+        if row and status == JobStatus.READY_TO_APPLY:
+            import time
+            from .browser_lock import clear_stale_chromium_locks, has_live_chromium_process, set_manual_control
+
+            set_manual_control(settings.data_dir, True, f"apply-url {url[:80]}")
+            try:
+                for _ in range(20):
+                    if not has_live_chromium_process():
+                        clear_stale_chromium_locks(settings.browser_profile_dir)
+                        break
+                    time.sleep(1.5)
+                final_st = orch.browser_applier.apply(row, allow_during_manual_lock=True)
+            finally:
+                set_manual_control(settings.data_dir, False)
+        else:
+            final_st = status
+        updated = orch.db.get_job(job_id)
+        print(
+            json.dumps(
+                {
+                    "job_id": job_id,
+                    "is_new": is_new,
+                    "title": updated["title"] if updated else posting.title,
+                    "status": final_st.value,
+                    "notes": updated["notes"] if updated else "",
+                    "resume_pdf": tailored.pdf_path,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return
 
     if args.command == "run-daemon":
         orch.run_daemon()

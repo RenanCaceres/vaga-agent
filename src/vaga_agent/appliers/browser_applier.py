@@ -194,7 +194,7 @@ class BrowserApplier:
         self.telegram = telegram_service
         self.matcher = matcher
 
-    def apply(self, job_row: dict[str, Any]) -> JobStatus:
+    def apply(self, job_row: dict[str, Any], allow_during_manual_lock: bool = False) -> JobStatus:
         job_id = int(job_row["id"])
         apply_url = (job_row.get("apply_url") or job_row.get("url") or "").strip()
         pdf_path_str = (job_row.get("resume_pdf_path") or "").strip()
@@ -209,7 +209,7 @@ class BrowserApplier:
             return JobStatus.PJ_MANUAL_REVIEW
 
         # Respect manual noVNC lock so the daemon NEVER fights the user over Chromium!
-        if is_manual_control_active(self.settings.data_dir):
+        if not allow_during_manual_lock and is_manual_control_active(self.settings.data_dir):
             logger.info("BrowserApplier paused for job #%d (MANUAL_CONTROL.lock active — user controlling noVNC)", job_id)
             return JobStatus.READY_TO_APPLY
 
@@ -632,6 +632,10 @@ class BrowserApplier:
             "Aplicar para esta vaga",
             "Aplicar para a vaga",
             "Aplicar agora",
+            "Continuar inscrição",
+            "Enviar inscrição",
+            "Finalizar inscrição",
+            "Concluir inscrição",
             "Inscrever-me",
             "Inscrever-se",
             "Enviar candidatura",
@@ -726,76 +730,149 @@ class BrowserApplier:
                     )
                     return JobStatus.APPLIED_BROWSER
 
-        did_upload = self._upload_pdf_if_present(page, job_id, pdf_path_str)
-        missing, filled_count = self._fill_visible_fields_with_count(page, job_id, contract, work_mode)
-        if missing:
-            return self._pause_for_unknown_question(job_row, page.url or apply_url, missing[0])
+        # Walk through up to 5 steps on external multi-step forms (e.g., InHire, Greenhouse, Lever, Ashby, Tally)
+        total_filled = 0
+        any_upload = False
+        for step_num in range(1, 6):
+            self._dismiss_cookie_banner(page)
+            cur_url = page.url or apply_url
+            cur_text = page.inner_text("body") if page.locator("body").count() else ""
+            cur_html = page.content()
 
-        gate_after = detect_human_gate(page.inner_text("body"), page.content(), page.url or apply_url)
-        if gate_after:
-            return self._pause_for_human(page, job_row, page.url or apply_url, gate_after, pdf_path_str)
+            gate_step = detect_human_gate(cur_text, cur_html, cur_url)
+            if gate_step:
+                return self._pause_for_human(page, job_row, cur_url, gate_step, pdf_path_str)
 
-        if self.settings.dry_run:
-            shot = self.settings.screenshots_dir / f"job_{job_id}_dryrun.png"
-            page.screenshot(path=str(shot), full_page=False)
-            self.db.update_job_status(
-                job_id,
-                JobStatus.SIMULATED_DRY_RUN,
-                notes=f"[DRY_RUN] Formulário preenchido sem clicar em enviar (screenshot: {shot.name}).",
-                mark_applied=True,
-            )
-            return JobStatus.SIMULATED_DRY_RUN
+            test_step = detect_active_test_screen(cur_text)
+            if test_step:
+                return self._pause_for_human(
+                    page,
+                    job_row,
+                    cur_url,
+                    f"Portal iniciou teste interativo ({test_step}) antes da candidatura. Pausado para você fazer.",
+                    pdf_path_str,
+                )
 
-        # Only submit when we actually filled >= 1 form field or uploaded a resume PDF (never click a page search bar!)
-        if filled_count > 0 or did_upload:
+            if step_num > 1 and any(sig in cur_text.lower() for sig in GENERIC_SUBMISSION_SUCCESS_SIGNALS):
+                self.db.update_job_status(
+                    job_id,
+                    JobStatus.APPLIED_BROWSER,
+                    notes=f"Formulário enviado e confirmado via Chromium ({total_filled} campos, PDF={'sim' if any_upload else 'não'}) em {cur_url}",
+                    mark_applied=True,
+                )
+                if self.telegram and self.telegram.is_configured:
+                    self.telegram.send_text(
+                        f"✅ Candidatura enviada via portal: {job_row['title']} ({job_row['company']})\nLink: {cur_url}"
+                    )
+                return JobStatus.APPLIED_BROWSER
+
+            did_upload = self._upload_pdf_if_present(page, job_id, pdf_path_str)
+            any_upload = any_upload or did_upload
+            missing, filled_count = self._fill_visible_fields_with_count(page, job_id, contract, work_mode)
+            total_filled += filled_count
+            if missing:
+                return self._pause_for_unknown_question(job_row, cur_url, missing[0])
+
+            gate_after = detect_human_gate(page.inner_text("body"), page.content(), page.url or apply_url)
+            if gate_after:
+                return self._pause_for_human(page, job_row, page.url or apply_url, gate_after, pdf_path_str)
+
+            if self.settings.dry_run:
+                shot = self.settings.screenshots_dir / f"job_{job_id}_dryrun.png"
+                page.screenshot(path=str(shot), full_page=False)
+                self.db.update_job_status(
+                    job_id,
+                    JobStatus.SIMULATED_DRY_RUN,
+                    notes=f"[DRY_RUN] Formulário preenchido no passo {step_num} sem clicar em enviar (screenshot: {shot.name}).",
+                    mark_applied=True,
+                )
+                return JobStatus.SIMULATED_DRY_RUN
+
+            # Only submit/advance when we actually filled >= 1 form field or uploaded a resume PDF (never click a page search bar!)
+            if total_filled == 0 and not any_upload:
+                break
+
             submit_btn = self._find_visible_apply_cta(page)
             if submit_btn is None:
                 cand_sub = page.locator(
                     'button[type="submit"]:not(:has-text("Buscar")):not(:has-text("Achar")):not(:has-text("Pesquisar")), '
-                    'button:has-text("Enviar"), button:has-text("Submit")'
+                    'button:has-text("Enviar"), button:has-text("Avançar"), button:has-text("Continuar"), button:has-text("Submit")'
                 )
-                if cand_sub.count() > 0 and cand_sub.first.is_visible():
-                    submit_btn = cand_sub.first
+                for si in range(min(cand_sub.count(), 6)):
+                    cand = cand_sub.nth(si)
+                    try:
+                        if cand.is_visible() and not cand.is_disabled():
+                            submit_btn = cand
+                            break
+                    except Exception:
+                        continue
 
-            if submit_btn is not None:
+            if submit_btn is None:
+                break
+
+            prev_sig = (cur_url, hash(cur_text[:2000]))
+            try:
                 submit_btn.scroll_into_view_if_needed(timeout=4000)
                 submit_btn.click(timeout=8000)
-                page.wait_for_timeout(3500)
-                after_url = page.url or apply_url
-                after_text = page.inner_text("body") if page.locator("body").count() else ""
-                after_html = page.content()
+            except Exception as exc:
+                logger.info("Generic submit button on job #%d not clickable: %s", job_id, exc)
+                break
+            page.wait_for_timeout(3500)
 
-                # NEVER blindly mark APLICADA_PORTAL if clicking submit led to a login wall, 2FA, or CAPTCHA!
-                gate_post = detect_human_gate(after_text, after_html, after_url)
-                if gate_post:
-                    return self._pause_for_human(page, job_row, after_url, gate_post, pdf_path_str)
+            after_url = page.url or apply_url
+            after_text = page.inner_text("body") if page.locator("body").count() else ""
+            after_html = page.content()
 
-                low_after = after_text.lower()
-                if any(err in low_after for err in FORM_VALIDATION_ERROR_SIGNALS):
-                    return self._pause_for_human(
-                        page,
-                        job_row,
-                        after_url,
-                        "Formulário exibiu campo obrigatório pendente após clique em enviar; pausado para você concluir.",
-                        pdf_path_str,
+            # NEVER blindly mark APLICADA_PORTAL if clicking submit led to a login wall, 2FA, or CAPTCHA!
+            gate_post = detect_human_gate(after_text, after_html, after_url)
+            if gate_post:
+                return self._pause_for_human(page, job_row, after_url, gate_post, pdf_path_str)
+
+            low_after = after_text.lower()
+            has_success_banner = any(sig in low_after for sig in GENERIC_SUBMISSION_SUCCESS_SIGNALS)
+            remaining_inputs = page.locator('input[type="file"], input[type="email"], input[type="text"], textarea').count()
+            if has_success_banner:
+                self.db.update_job_status(
+                    job_id,
+                    JobStatus.APPLIED_BROWSER,
+                    notes=f"Formulário enviado e confirmado via Chromium ({total_filled} campos, PDF={'sim' if any_upload else 'não'}) em {after_url}",
+                    mark_applied=True,
+                )
+                if self.telegram and self.telegram.is_configured:
+                    self.telegram.send_text(
+                        f"✅ Candidatura enviada via portal: {job_row['title']} ({job_row['company']})\nLink: {after_url}"
                     )
+                return JobStatus.APPLIED_BROWSER
 
-                has_success_banner = any(sig in low_after for sig in GENERIC_SUBMISSION_SUCCESS_SIGNALS)
-                remaining_inputs = page.locator('input[type="file"], input[type="email"], textarea').count()
-                if has_success_banner or remaining_inputs == 0:
-                    self.db.update_job_status(
-                        job_id,
-                        JobStatus.APPLIED_BROWSER,
-                        notes=f"Formulário enviado e confirmado via Chromium ({filled_count} campos, PDF={'sim' if did_upload else 'não'}) em {after_url}",
-                        mark_applied=True,
-                    )
-                    return JobStatus.APPLIED_BROWSER
-
+            if any(err in low_after for err in FORM_VALIDATION_ERROR_SIGNALS):
                 return self._pause_for_human(
                     page,
                     job_row,
                     after_url,
-                    "Formulário preenchido, mas o portal não exibiu confirmação clara de candidatura enviada. Verifique no link.",
+                    "Formulário exibiu campo obrigatório pendente após clique em enviar; pausado para você concluir.",
+                    pdf_path_str,
+                )
+
+            if remaining_inputs == 0 and (after_url != cur_url or hash(after_text[:2000]) != prev_sig[1]):
+                self.db.update_job_status(
+                    job_id,
+                    JobStatus.APPLIED_BROWSER,
+                    notes=f"Formulário enviado e confirmado via Chromium ({total_filled} campos, PDF={'sim' if any_upload else 'não'}) em {after_url}",
+                    mark_applied=True,
+                )
+                if self.telegram and self.telegram.is_configured:
+                    self.telegram.send_text(
+                        f"✅ Candidatura enviada via portal: {job_row['title']} ({job_row['company']})\nLink: {after_url}"
+                    )
+                return JobStatus.APPLIED_BROWSER
+
+            # If we advanced to a new step (new inputs / new screen), continue loop to fill Step 2+!
+            if (after_url, hash(after_text[:2000])) == prev_sig:
+                return self._pause_for_human(
+                    page,
+                    job_row,
+                    after_url,
+                    "Formulário preenchido, mas o portal não avançou ou não exibiu confirmação clara de envio. Verifique no link.",
                     pdf_path_str,
                 )
 
@@ -903,13 +980,19 @@ class BrowserApplier:
                 role = (el.get_attribute("role") or "").lower()
                 if role == "searchbox":
                     continue
-                if (el.input_value() or "").strip():
+                cur_val = (el.input_value() or "").strip()
+                el_type = (el.get_attribute("type") or "").lower()
+                # Treat bare country-code prefix in tel fields (e.g. InHire pre-filling "+55") as empty!
+                is_bare_tel_prefix = (
+                    el_type == "tel" and bool(re.match(r"^\+?\d{1,3}$", cur_val))
+                )
+                if cur_val and not is_bare_tel_prefix:
                     continue
                 label = self._resolve_field_label(page, el)
                 if not label:
                     continue
                 low_lbl = label.lower()
-                if any(skip in low_lbl for skip in ("buscar", "pesquisar", "search", "filtrar")):
+                if any(skip in low_lbl for skip in ("buscar", "pesquisar", "search", "filtrar", "phonecountry")):
                     continue
 
                 is_optional = "opcional" in low_lbl or "optional" in low_lbl
@@ -921,15 +1004,27 @@ class BrowserApplier:
                 )
                 answer = self.qa.lookup_answer(label, contract_type=contract, work_mode=work_mode)
                 if answer:
-                    el_type = (el.get_attribute("type") or "").lower()
                     if el_type == "number":
                         digits = re.sub(r"[^\d]", "", answer)
                         answer = digits or answer
                     elif el_type == "tel" or any(k in low_lbl for k in ("celular", "telefone", "whatsapp", "phone")):
-                        # If a country-code selector (+55 / BR+55) is next to this input, strip leading +55
-                        if page.locator('text=/BR\\+55|\\+55/').count() > 0:
+                        # Strip +55 ONLY if a separate country-code picker exists AND the field itself did NOT start with "+55"
+                        if not cur_val.startswith("+") and page.locator('text=/BR\\+55|\\+55/').count() > 0:
                             answer = re.sub(r"^\+?55\s*", "", answer).strip()
                     el.fill(answer)
+                    # For autocomplete/combobox text inputs (e.g., InHire country/city), select matching dropdown item if one popped open!
+                    if any(k in low_lbl for k in ("país", "pais", "country", "cidade", "district", "município")):
+                        page.wait_for_timeout(350)
+                        ac_opts = page.locator('[role="option"]:visible, [role="listbox"] li:visible, ul[class*="menu"] li:visible')
+                        if ac_opts.count() > 0:
+                            ac_labels = [(ac_opts.nth(i).inner_text() or "").strip() for i in range(min(ac_opts.count(), 12))]
+                            ac_match = match_options_from_answer(answer, ac_labels, allow_multiple=False)
+                            if ac_match:
+                                try:
+                                    ac_opts.nth(ac_match[0]).click(timeout=2000)
+                                    page.wait_for_timeout(200)
+                                except Exception:
+                                    pass
                 elif is_required:
                     selector_hint = el.get_attribute("name") or el.get_attribute("id") or f"field_{idx}"
                     missing_questions.append((label, selector_hint, []))

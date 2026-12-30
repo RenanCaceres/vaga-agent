@@ -55,6 +55,10 @@ faq:
     patterns: ["cidade", "município", "onde você mora", "localização", "endereço"]
     answer: "Cornélio Procópio - PR"
 
+  - key: "pais"
+    patterns: ["país", "pais", "selecione o país", "country"]
+    answer: "Brasil"
+
   - key: "curso_faculdade"
     patterns: ["curso", "graduação", "faculdade", "universidade", "instituição de ensino"]
     answer: "Análise e Desenvolvimento de Sistemas"

@@ -51,6 +51,7 @@ def test_question_normalization_strips_numbering_and_gupy_noise(tmp_path: Path):
     assert qa.lookup_answer("2. Possui noções de computação em nuvem, preferencialmente AWS?") == "Sim"
     assert qa.lookup_answer("3. Possui alguma certificação? Se sim, cite: *") is not None
     assert qa.lookup_answer("5. Possui conhecimentos básicos de sistemas operacionais Linux *") == "Sim"
+    assert qa.lookup_answer("Selecione o país") == "Brasil"
 
 
 def test_match_options_single_and_multi_select():
