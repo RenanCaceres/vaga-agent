@@ -40,17 +40,36 @@ CLT_PATTERN = re.compile(r"\b(clt|carteira\s+assinada|efetivo)\b", re.IGNORECASE
 
 REMOTE_PATTERN = re.compile(r"\b(remoto|home\s*office|remote|100%\s*remoto|trabalho\s+remoto)\b", re.IGNORECASE)
 HYBRID_PATTERN = re.compile(r"\b(h[ií]brido|hybrid)\b", re.IGNORECASE)
-ONSITE_PATTERN = re.compile(r"\b(presencial|on[\s\-]?site)\b", re.IGNORECASE)
+ONSITE_PATTERN = re.compile(r"\b(presencial|on[\s\-]?site|alocado)\b", re.IGNORECASE)
 
 # International / non-Brazil signals -> strictly rejected when only_brazil_jobs=true
 FOREIGN_LOCATION_PATTERN = re.compile(
-    r"(\b(?:united\s+states|u\.s\.a?\.?|us[\s\-]only|united\s+kingdom|uk[\s\-]only|england|london|"
+    r"(\b(?:united\s+states|u\.s\.a?\.?|us[\s\-]only|us\s+company|united\s+kingdom|uk[\s\-]only|england|london|"
     r"canada|germany|berlin|munich|france|paris|spain|madrid|portugal|lisbon|lisboa|ireland|dublin|"
     r"netherlands|amsterdam|india|bengaluru|bangalore|hyderabad|mumbai|delhi|pune|noida|gurgaon|"
     r"gurugram|chennai|kolkata|ahmedabad|jaipur|pakistan|nigeria|lagos|kenya|philippines|manila|"
     r"australia|sydney|melbourne|singapore|dubai|emea|apac|eu[\s\-]only|immediatejoiner|"
-    r"immediate\s+joiner|lpa|ctc|\(usd\)|in\s+usd|us\s+citizens?\s+only|"
-    r"authorized\s+to\s+work\s+in\s+the\s+(?:us|u\.s\.|uk|canada))\b|@[a-z0-9.\-]+\.in\b)",
+    r"immediate\s+joiner|lpa|ctc|\(usd\)|in\s+usd|vaga\s+internacional|empresa\s+(?:americana|estrangeira|dos\s+eua)|"
+    r"us\s+citizens?\s+only|authorized\s+to\s+work\s+in\s+the\s+(?:us|u\.s\.|uk|canada))\b|"
+    r"\busd\s*\d|\busd\b.*\/m[eê]s|@[a-z0-9.\-]+\.in\b)",
+    re.IGNORECASE,
+)
+
+# Experience requirement >= 3 years -> outside Estágio / Júnior scope
+HIGH_EXPERIENCE_YEARS_PATTERN = re.compile(
+    r"(\b(?:[3-9]|1[0-5])\s*\+\s*(?:anos?|years?)\b|"
+    r"\b(?:m[ií]nimo\s+de|pelo\s+menos|mais\s+de|at\s+least|minimum\s+(?:of\s+)?)\s*(?:[3-9]|1[0-5])\s*(?:\+\s*)?(?:anos?|years?)\b|"
+    r"\b(?:[3-9]|1[0-5])\s*(?:a|-|–)\s*(?:[4-9]|1[0-9])\s*(?:anos?|years?)\s*(?:de\s+experi[eê]ncia|of\s+experience)\b|"
+    r"\b(?:[3-9]|1[0-5])\s*(?:anos?|years?)\s*(?:de\s+experi[eê]ncia|of\s+(?:software\s+|professional\s+|work\s+|proven\s+)?experience)\b)",
+    re.IGNORECASE,
+)
+
+# Fluent / C1 / C2 English requirement -> outside candidate's Intermediate English level
+FLUENT_ENGLISH_PATTERN = re.compile(
+    r"(\bingl[eê]s\s*(?:n[ií]vel\s*)?[:\-]?\s*(?:fluente|avan[cç]ado|c1\+?|c2)\b|"
+    r"\benglish\s*(?:level)?\s*[:\-]?\s*(?:c1\+?|c2|fluent|native)\b|"
+    r"\bfluent\s+(?:in\s+)?(?:spoken\s+and\s+written\s+)?english\b|"
+    r"\bstrong\s+communication\s+skills\s+in\s+both\s+spoken\s+and\s+written\s+english\b)",
     re.IGNORECASE,
 )
 
@@ -110,6 +129,9 @@ CLOSED_JOB_PAGE_SIGNALS = (
     "esta oportunidade foi encerrada",
     "no longer accepting applications",
     "this job has expired",
+    "this job is closed",
+    "job is closed",
+    "position is closed",
     "job not found",
     "page not found",
 )
@@ -282,8 +304,15 @@ def extract_external_apply_urls(text: str, source_url: str = "") -> list[str]:
             continue
         if u not in urls:
             urls.append(u)
-    # Sort preferred ATS / job-board URLs first while preserving original relative order
-    urls.sort(key=lambda u: 0 if any(h in u.lower() for h in PREFERRED_ATS_URL_HINTS) else 1)
+
+    def _url_rank(u: str) -> tuple[int, int]:
+        parsed = urlparse(u)
+        is_root = 1 if parsed.path.strip("/") == "" and not parsed.query else 0
+        is_ats = 0 if any(h in u.lower() for h in PREFERRED_ATS_URL_HINTS) else 1
+        # Prefer non-root deep job links first (e.g. coodesh.com/jobs/... over bare https://coodesh.com)
+        return (is_root, is_ats)
+
+    urls.sort(key=_url_rank)
     return urls
 
 
@@ -338,6 +367,21 @@ class JobMatcher:
         if not self.qa_bank.get("candidate_rules", {}).get("is_pcd", False):
             if EXCLUSIVE_PCD_PATTERN.search(f"{job_title}\n{page_text[:1200]}"):
                 return JobStatus.REJECTED, "Página da vaga indica vaga afirmativa exclusiva para PCD."
+
+        # Check years of experience >= 3 or C1/Fluent English or international US company on live page!
+        # Inspect main job content (first 3200 chars, before "Other jobs you might like" recommendations!)
+        main_content = page_text[:3200]
+        exp_hit = HIGH_EXPERIENCE_YEARS_PATTERN.search(main_content)
+        if exp_hit:
+            return JobStatus.REJECTED, f"Página ao vivo exige experiência elevada ({exp_hit.group(0).strip()}) — fora do perfil Estágio/Júnior."
+
+        eng_hit = FLUENT_ENGLISH_PATTERN.search(main_content)
+        if eng_hit and self.qa_bank.get("candidate_rules", {}).get("max_english_level", "intermediario").lower() in ("basico", "intermediario"):
+            return JobStatus.REJECTED, f"Página ao vivo exige inglês avançado/fluente ({eng_hit.group(0).strip()})."
+
+        if self.qa_bank.get("candidate_rules", {}).get("only_brazil_jobs", True):
+            if FOREIGN_LOCATION_PATTERN.search(_strip_accents(main_content[:1500]).lower()) and not re.search(r"\b(clt|r\$\s*\d)\b", main_content[:1500], re.IGNORECASE):
+                return JobStatus.REJECTED, "Página ao vivo indica vaga internacional / empresa estrangeira em USD."
 
         # Check live page work mode (Hybrid / Presencial) against allowed local region!
         # Inspect header/summary (first 1800 chars) so "Outras vagas similares" sidebar doesn't pollute mode!
@@ -398,13 +442,25 @@ class JobMatcher:
         else:
             channel = ApplyChannel.UNKNOWN
 
-        # 2. Seniority check — reject Pleno/Senior unless title explicitly says Estágio/Júnior
+        # 2. Seniority check — reject Pleno/Senior OR >= 3 years experience OR C1/Fluent English
         is_intern = bool(INTERN_PATTERN.search(full_text))
         is_junior = bool(JUNIOR_PATTERN.search(full_text))
         has_senior_title = bool(SENIOR_PATTERN.search(job.title))
         has_senior_only = bool(SENIOR_PATTERN.search(full_text)) and not (is_intern or is_junior)
+        exp_years_hit = HIGH_EXPERIENCE_YEARS_PATTERN.search(full_text)
+        fluent_eng_hit = (
+            FLUENT_ENGLISH_PATTERN.search(full_text)
+            if self.qa_bank.get("candidate_rules", {}).get("max_english_level", "intermediario").lower() in ("basico", "intermediario")
+            else None
+        )
 
-        if has_senior_title or has_senior_only:
+        if has_senior_title or has_senior_only or exp_years_hit or fluent_eng_hit:
+            if exp_years_hit:
+                rej_reason = f"Vaga exige experiência elevada ({exp_years_hit.group(0).strip()}) — fora do perfil Estágio/Júnior."
+            elif fluent_eng_hit:
+                rej_reason = f"Vaga exige inglês avançado/fluente ({fluent_eng_hit.group(0).strip()}) — perfil com inglês intermediário."
+            else:
+                rej_reason = "Vaga exige senioridade acima de Estágio/Júnior (Pleno/Sênior/Liderança)."
             ev = MatchEvaluation(
                 eligible=False,
                 match_score=10,
@@ -416,7 +472,7 @@ class JobMatcher:
                 recruiter_email=recruiter_email,
                 apply_url=apply_url,
                 requested_email_subject=requested_subject,
-                reason="Vaga exige senioridade acima de Estágio/Júnior (Pleno/Sênior/Liderança).",
+                reason=rej_reason,
             )
             return ev, JobStatus.REJECTED
 

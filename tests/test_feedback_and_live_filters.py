@@ -89,6 +89,49 @@ def test_infojobs_rj_presencial_rejected_by_url_and_live_page_revalidation(tmp_p
     assert detect_human_gate("404 Opa", '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script>') is None
     assert detect_human_gate("Checking", '<div class="cf-turnstile"></div>') is not None
 
+    # 5. Strider #338: 5+ years of experience, C1 English, USD/International & THIS JOB IS CLOSED -> all rejected!
+    strider_job = JobPosting(
+        external_id="gh_strider_338",
+        source="github:backend-br/vagas",
+        title="[Remoto] Back-end developer Net- (Strider)",
+        company="Strider",
+        location="Remoto",
+        url="https://github.com/backend-br/vagas/issues/12432",
+        apply_url="https://app.onstrider.com/r/claudiaantunes?job=abc",
+        description="VAGA INTERNACIONAL | REMOTA | USD\nUSD 4.000-6.000/mês\nInglês C1+\n5+ anos de experiência\n.NET, C#, SQL",
+        track_hint="backend",
+    )
+    _, st_strider = matcher.evaluate(strider_job)
+    assert st_strider == JobStatus.REJECTED
+
+    live_strider_st, _ = matcher.check_live_page_disqualification(
+        "Back-end Engineer\nUS Company\nSeniority 5+ years\nEnglish level C1\nRequirements: 5+ years of software development experience",
+        "https://app.onstrider.com/r/claudiaantunes?job=abc",
+        "Back-end Engineer",
+    )
+    assert live_strider_st == JobStatus.REJECTED
+
+    # 6. Coodesh #345: GitHub label "Alocado" in Nova Lima -> rejected as distant Presencial, and deep /jobs/ URL beats bare homepage!
+    from vaga_agent.matcher import extract_external_apply_urls
+
+    urls = extract_external_apply_urls(
+        "url [https://coodesh.com](https://coodesh.com/jobs/full-cycle-developer-junior-192511247) para candidatura"
+    )
+    assert urls[0].startswith("https://coodesh.com/jobs/full-cycle")
+
+    coodesh_alocado = JobPosting(
+        external_id="gh_coodesh_345",
+        source="github:frontendbr/vagas",
+        title="[Nova Lima, Brasil] Full Cycle Developer (Júnior) na Coodesh",
+        company="Coodesh",
+        location="Brasil",
+        url="https://github.com/frontendbr/vagas/issues/8580",
+        description="Labels: Júnior, CLT, Alocado\nNova Lima - MG. React, Node.js, TypeScript.",
+        track_hint="fullstack",
+    )
+    _, st_alocado = matcher.evaluate(coodesh_alocado)
+    assert st_alocado == JobStatus.REJECTED
+
 
 def test_telegram_human_buttons_ok_enters_report_and_fail_triggers_self_improvement(tmp_path: Path):
     s = _make_settings(tmp_path)
