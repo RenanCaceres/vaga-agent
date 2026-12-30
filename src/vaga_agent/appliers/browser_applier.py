@@ -224,18 +224,10 @@ class BrowserApplier:
                         locale="pt-BR",
                     )
                     page = context.new_page()
-                    page.set_default_timeout(20000)
-                    page.goto(apply_url, wait_until="domcontentloaded")
+                    page.set_default_timeout(30000)
+                    page.goto(apply_url, wait_until="domcontentloaded", timeout=35000)
                     if is_gupy:
-                        # Gupy is a heavy React/Next.js SPA — wait for real content (not the initial spinner!)
-                        try:
-                            page.wait_for_selector(
-                                'h1, form, button:has-text("Candidatar"), input[type="email"], input[name*="cpf"]',
-                                timeout=12000,
-                            )
-                        except Exception:
-                            pass
-                        page.wait_for_timeout(1500)
+                        self._wait_for_gupy_hydration(page, timeout_ms=35000)
                     else:
                         page.wait_for_timeout(2500)
 
@@ -254,6 +246,30 @@ class BrowserApplier:
             self.db.update_job_status(job_id, JobStatus.WAITING_HUMAN, notes=f"Erro ao abrir portal: {exc}")
             return JobStatus.WAITING_HUMAN
 
+    def _wait_for_gupy_hydration(self, page: Any, timeout_ms: int = 35000) -> None:
+        """Waits for Gupy's heavy React/Next.js SPA to finish hydrating past the initial blue spinner."""
+        try:
+            page.wait_for_selector(
+                'h1, form, input[type="email"], input[type="text"], '
+                'button:has-text("Candidatar-se"), a:has-text("Candidatar-se"), '
+                'button:has-text("Enviar candidatura"), button:has-text("Continuar")',
+                timeout=timeout_ms,
+            )
+        except Exception:
+            pass
+        page.wait_for_timeout(2000)
+
+    def _is_gupy_still_loading(self, page_text: str) -> bool:
+        """Detects when Gupy is still stuck on its blue spinner (only cookie banner text visible)."""
+        cleaned = re.sub(
+            r"ao clicar em.*?privacidade|rejeitar todos|aceitar cookies|configurar cookies",
+            "",
+            page_text or "",
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        return len(cleaned) < 60
+
     def _run_gupy_registration(
         self,
         page: Any,
@@ -265,18 +281,43 @@ class BrowserApplier:
     ) -> JobStatus:
         """
         Gupy registration-only flow:
-        Clicks 'Candidatar-se para a vaga', uploads tailored PDF, fills additional questions,
-        submits registration, and STOPS right before any tests (so Gupy notifies Renan by email).
+        Clicks 'Candidatar-se para a vaga', uploads tailored PDF, fills additional/personalized questions
+        (asking via Telegram + memorizing in SQLite if any question is new), submits registration,
+        and STOPS right before any tests (so Gupy notifies Renan by email).
         """
         job_id = int(job_row["id"])
         page_text = page.inner_text("body") if page.locator("body").count() else ""
         page_html = page.content()
 
+        # If Gupy is still on the blue spinner, retry silently next cycle without spamming Telegram!
+        if self._is_gupy_still_loading(page_text):
+            logger.info("Gupy job #%d still on loading spinner after 35s; will retry silently next cycle.", job_id)
+            self.db.update_job_status(
+                job_id,
+                JobStatus.READY_TO_APPLY,
+                notes="Gupy ainda carregando (SPA lenta) — tentará novamente no próximo ciclo.",
+            )
+            return JobStatus.READY_TO_APPLY
+
+        low_text = page_text.lower()
+        # Closed / expired Gupy vacancy -> silently mark DESCARTADA
+        if any(
+            sig in low_text
+            for sig in (
+                "vaga encerrada",
+                "inscrições encerradas",
+                "esta vaga não está mais disponível",
+                "vaga não encontrada",
+                "página não encontrada",
+            )
+        ):
+            self.db.update_job_status(job_id, JobStatus.REJECTED, notes="Vaga encerrada/indisponível na Gupy.")
+            return JobStatus.REJECTED
+
         gate = detect_human_gate(page_text, page_html)
         if gate:
             return self._pause_for_human(page, job_row, apply_url, gate, pdf_path_str)
 
-        low_text = page_text.lower()
         if any(sig in low_text for sig in ("você já se candidatou", "acompanhar candidatura")):
             self.db.update_job_status(
                 job_id,
@@ -286,14 +327,16 @@ class BrowserApplier:
             )
             return JobStatus.APPLIED_BROWSER
 
-        # Step 1: Click Gupy apply CTA on job landing page
+        # Step 1: Click Gupy apply CTA on job landing page (if not already on Candidatura rápida form)
+        has_quick_form = page.locator('input[type="email"], input[name*="cpf"], input[type="tel"]').count() > 0
         apply_cta = page.locator(
             'button:has-text("Candidatar-se para a vaga"), a:has-text("Candidatar-se para a vaga"), '
             'button:has-text("Candidatar-se"), a:has-text("Candidatar-se")'
         )
-        if apply_cta.count() > 0 and apply_cta.first.is_visible():
+        if not has_quick_form and apply_cta.count() > 0 and apply_cta.first.is_visible():
             apply_cta.first.click()
-            page.wait_for_timeout(2500)
+            self._wait_for_gupy_hydration(page, timeout_ms=20000)
+            self._dismiss_cookie_banner(page)
 
         # Step 2: Walk through registration steps (Cadastro / Currículo / Perguntas adicionais), max 5 steps
         for step_num in range(1, 6):
@@ -356,7 +399,8 @@ class BrowserApplier:
                 return JobStatus.SIMULATED_DRY_RUN
 
             final_btn.first.click()
-            page.wait_for_timeout(2500)
+            self._wait_for_gupy_hydration(page, timeout_ms=15000)
+            self._dismiss_cookie_banner(page)
 
         # Final post-loop confirmation check
         end_text = (page.inner_text("body") if page.locator("body").count() else "").lower()
