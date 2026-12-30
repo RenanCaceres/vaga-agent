@@ -3,7 +3,10 @@ from __future__ import annotations
 import json
 import logging
 import re
+from datetime import datetime
 from typing import Any
+from urllib.parse import parse_qs, urlparse
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -17,25 +20,150 @@ logger = logging.getLogger(__name__)
 
 TAG_Q_PREFIX_RE = re.compile(r"^\s*#?Q(\d+)\s*[:\-–—]?\s*(.+)$", re.IGNORECASE | re.DOTALL)
 TAG_F_PREFIX_RE = re.compile(r"^\s*#?F(\d+)\s*[:\-–—]?\s*(.+)$", re.IGNORECASE | re.DOTALL)
+JOB_ID_MENTION_RE = re.compile(r"(?:#|vaga\s+#?|id\s+#?)(\d{1,6})\b", re.IGNORECASE)
+
+TELEGRAM_BOT_COMMANDS: list[dict[str, str]] = [
+    {"command": "status", "description": "Resumo do dia (aplicadas hoje) e fila"},
+    {"command": "pendentes", "description": "Listar vagas aguardando ação humana"},
+    {"command": "aplicadas", "description": "Ver vagas aplicadas hoje e recentes"},
+    {"command": "pj", "description": "Ver vagas PJ separadas para análise"},
+    {"command": "perguntas", "description": "Listar perguntas #Q abertas"},
+    {"command": "melhorias", "description": "Ver regras aprendidas com feedbacks"},
+    {"command": "relatorio", "description": "Enviar o relatório diário agora"},
+    {"command": "pausar", "description": "Pausar navegador da IA (usar noVNC)"},
+    {"command": "retomar", "description": "Devolver o navegador para a IA"},
+    {"command": "ajuda", "description": "Como usar comandos e o chatbot"},
+]
+
+_CHAT_STOPWORDS = {
+    "a", "o", "as", "os", "de", "da", "do", "das", "dos", "e", "em", "na", "no", "nas", "nos",
+    "que", "qual", "quais", "como", "por", "para", "pra", "com", "sem", "um", "uma", "uns", "umas",
+    "tem", "tenho", "esta", "estao", "estão", "está", "foi", "foram", "ser", "seria", "seriam",
+    "essa", "essas", "esse", "esses", "isso", "isto", "aqui", "ali", "me", "meu", "minha", "voce",
+    "você", "ele", "ela", "eles", "elas", "vaga", "vagas", "aberto", "abertas", "aberta", "mostra",
+    "mostrar", "mostre", "lista", "listar", "liste", "fala", "fale", "diga", "ver", "sobre", "hoje",
+    "agora", "mais", "menos", "todas", "todos", "alguma", "algumas", "quantas", "quantos", "onde",
+}
+
+
+def _compact_url(url: str) -> str:
+    """Shortens noisy Indeed click-tracking redirect URLs to clean canonical job links."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+        if "indeed." in (parsed.netloc or "").lower() and "/rc/clk" in parsed.path:
+            jk = (parse_qs(parsed.query).get("jk") or [""])[0].strip()
+            if jk:
+                return f"https://{parsed.netloc}/viewjob?jk={jk}"
+    except Exception:
+        pass
+    return raw
+
+
+def _short_reason(text: str, limit: int = 95) -> str:
+    clean = re.sub(r"\s+", " ", (text or "")).strip()
+    if len(clean) <= limit:
+        return clean
+    return clean[: limit - 1].rstrip() + "…"
 
 
 class TelegramService:
     """
     Bidirectional Telegram bot service:
+    - Native Telegram `☰` Menu Button with all slash commands (`setMyCommands` + `setChatMenuButton`)
     - Real-time alerts (PJ review, CAPTCHA pause, daily summary, applied confirmations)
     - Human-action interactive inline buttons: `✅ Deu certo (Aplicada)` and `❌ Não deu certo`
-      (which prompts for justification, diagnoses whether it was an agent error, applies live
-      self-improvement rules in SQLite, and notifies the user immediately + in the Daily Report!)
     - Interactive Q&A loop for Gupy/portal custom questions (`#Q<id>`) with permanent SQLite memory
-    - Remote control commands from phone: `/status`, `/perguntas`, `/melhorias`, `/pausar`, `/retomar`.
+    - Read-only conversational chatbot grounded 100% in live SQLite data (Gemini + deterministic fallback)
+    - Remote control commands: `/status`, `/pendentes`, `/aplicadas`, `/pj`, `/perguntas`,
+      `/melhorias`, `/relatorio`, `/pausar`, `/retomar`, `/ajuda`.
     """
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self._chat_history: list[tuple[str, str]] = []
 
     @property
     def is_configured(self) -> bool:
         return bool(self.settings.telegram_bot_token and self.settings.telegram_chat_id)
+
+    def register_bot_commands(self) -> bool:
+        """Registers the Telegram `☰` menu button and slash-command list so commands appear in the UI."""
+        if not self.is_configured:
+            return False
+        base = f"https://api.telegram.org/bot{self.settings.telegram_bot_token}"
+        ok = False
+        try:
+            with httpx.Client(timeout=15.0) as client:
+                r1 = client.post(f"{base}/setMyCommands", json={"commands": TELEGRAM_BOT_COMMANDS})
+                ok = r1.status_code == 200 and bool((r1.json() or {}).get("ok"))
+                # Enable the native 3-bar Menu button ("commands") both globally and for the user's chat
+                client.post(f"{base}/setChatMenuButton", json={"menu_button": {"type": "commands"}})
+                client.post(
+                    f"{base}/setChatMenuButton",
+                    json={"chat_id": self.settings.telegram_chat_id, "menu_button": {"type": "commands"}},
+                )
+            if ok:
+                logger.info("Registered %d Telegram menu commands (☰).", len(TELEGRAM_BOT_COMMANDS))
+            else:
+                logger.warning("Telegram setMyCommands failed (HTTP %d): %s", r1.status_code, r1.text[:200])
+        except Exception as exc:
+            logger.warning("Telegram register_bot_commands failed: %s", exc)
+        return ok
+
+    def send_chat_action(self, action: str = "typing") -> None:
+        if not self.is_configured:
+            return
+        url = f"https://api.telegram.org/bot{self.settings.telegram_bot_token}/sendChatAction"
+        try:
+            with httpx.Client(timeout=8.0) as client:
+                client.post(url, json={"chat_id": self.settings.telegram_chat_id, "action": action})
+        except Exception:
+            pass
+
+    def send_long_text(self, text: str, reply_to_message_id: int | None = None, chunk_size: int = 3800) -> list[int]:
+        """Splits long messages cleanly on line boundaries so Telegram never truncates lists."""
+        clean = (text or "").strip()
+        if not clean:
+            return []
+        if len(clean) <= chunk_size:
+            mid = self.send_text_with_id(clean, reply_to_message_id=reply_to_message_id)
+            return [mid] if mid else []
+
+        chunks: list[str] = []
+        buf: list[str] = []
+        buf_len = 0
+        for line in clean.splitlines():
+            # Split single ultra-long line if needed
+            if len(line) > chunk_size:
+                if buf:
+                    chunks.append("\n".join(buf))
+                    buf, buf_len = [], 0
+                for i in range(0, len(line), chunk_size):
+                    chunks.append(line[i : i + chunk_size])
+                continue
+            added = len(line) + (1 if buf else 0)
+            if buf and buf_len + added > chunk_size:
+                chunks.append("\n".join(buf))
+                buf = [line]
+                buf_len = len(line)
+            else:
+                buf.append(line)
+                buf_len += added
+        if buf:
+            chunks.append("\n".join(buf))
+
+        sent_ids: list[int] = []
+        for idx, chunk in enumerate(chunks):
+            mid = self.send_text_with_id(
+                chunk,
+                reply_to_message_id=reply_to_message_id if idx == 0 else None,
+            )
+            if mid:
+                sent_ids.append(mid)
+        return sent_ids
 
     def send_text_with_id(
         self,
@@ -211,12 +339,14 @@ class TelegramService:
         db: Database,
         qa: QAManager,
         feedback_analyzer: Any | None = None,
+        llm: Any | None = None,
+        reporter: Any | None = None,
         poll_timeout: int = 0,
     ) -> list[dict[str, Any]]:
         """
         Polls Telegram Bot API `getUpdates` for BOTH `message` and `callback_query` (strictly
         for the configured chat_id). Supports real-time long-polling (`poll_timeout=20`) so
-        inline button taps respond in <300ms even while Chromium is busy!
+        inline button taps, slash commands, and chatbot queries respond in real time!
         """
         if not self.is_configured:
             return []
@@ -284,7 +414,7 @@ class TelegramService:
             msg_id = int(msg.get("message_id") or 0) or None
 
             if text.startswith("/"):
-                self._handle_command(text, db, msg_id)
+                self._handle_command(text, db, msg_id, reporter=reporter)
                 continue
 
             # 2a. Check if this message is a justification for a `❌ Não deu certo` feedback (#F)
@@ -296,22 +426,9 @@ class TelegramService:
             # 2b. Check if this message answers an open `#Q` custom portal question
             qid, clean_answer = self._match_reply_to_question(text, msg, db)
             if qid is None or not clean_answer:
-                # NEVER silently hijack a conversational message (like "E pq foi descartada?") into qa_learned!
-                open_qs = db.list_open_questions()
-                awaiting_fb = db.list_awaiting_feedback()
-                hint_lines = [
-                    "💬 Não salvei essa mensagem como resposta de formulário para evitar gravar algo errado por engano!"
-                ]
-                if open_qs:
-                    hint_lines.append(
-                        "• Para responder uma pergunta aberta, toque no botão 💬 Responder da pergunta (ou digite `#Q<n> resposta`):"
-                    )
-                    for q in open_qs[:5]:
-                        hint_lines.append(f"  - #Q{q.id}: {q.question_text[:65]}")
-                if awaiting_fb:
-                    hint_lines.append("• Ou responda à mensagem de justificativa `#F<n>` pendente.")
-                hint_lines.append("• Comandos úteis: /status, /perguntas, /melhorias, /pausar, /retomar")
-                self.send_text_with_id("\n".join(hint_lines), reply_to_message_id=msg_id)
+                # NEVER silently hijack a conversational message into qa_learned!
+                # Answer naturally as a read-only chatbot grounded 100% in live SQLite data.
+                self._handle_chatbot_message(text, db, llm, msg_id)
                 continue
 
             res = qa.apply_direct_answer(qid, clean_answer)
@@ -605,31 +722,399 @@ class TelegramService:
         # Never blindly capture unrelated conversational text (e.g. "E pq foi descartada?") as a form answer!
         return None, ""
 
-    def _handle_command(self, text: str, db: Database, reply_to: int | None) -> None:
+    def _format_local_dt(self, iso_ts: str | None) -> str:
+        raw = (iso_ts or "").strip()
+        if not raw:
+            return ""
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            tz = ZoneInfo(self.settings.timezone)
+            return dt.astimezone(tz).strftime("%d/%m %H:%M")
+        except Exception:
+            return raw[:16]
+
+    def _format_status_report(self, db: Database) -> str:
+        tz = ZoneInfo(self.settings.timezone)
+        now_local = datetime.now(tz)
+        today_label = now_local.strftime("%d/%m")
+        applied_today = db.list_applied_today(tz_name=self.settings.timezone)
+        today_portal = sum(1 for r in applied_today if r["status"] == JobStatus.APPLIED_BROWSER.value)
+        today_email = sum(1 for r in applied_today if r["status"] == JobStatus.APPLIED_EMAIL.value)
+
+        counts = db.get_status_counts()
+        open_qs = db.list_open_questions()
+        learned_rules = db.list_learned_rules()
+        paused = is_manual_control_active(self.settings.data_dir)
+
+        lines = [
+            f"📊 Status do Vaga-Agent 24/7 ({now_local.strftime('%d/%m %H:%M')}):",
+            "",
+            f"🚀 Aplicadas HOJE ({today_label}): {len(applied_today)} "
+            f"({today_portal} portal · {today_email} e-mail)",
+        ]
+        if applied_today:
+            for r in applied_today[:8]:
+                hm = self._format_local_dt(r.get("applied_at")).split(" ")[-1]
+                lines.append(f"  • [{hm}] #{r['id']} {r['title'][:50]} ({r['company'][:28]})")
+            if len(applied_today) > 8:
+                lines.append(f"  … e mais {len(applied_today) - 8} hoje (use /aplicadas)")
+
+        lines.append("")
+        lines.append("📦 Acumulado geral:")
+        for st, cnt in sorted(counts.items()):
+            lines.append(f"• {st}: {cnt}")
+        lines.append(f"• Perguntas abertas (#Q): {len(open_qs)}")
+        lines.append(f"• Regras aprendidas por feedback: {len(learned_rules)}")
+        lines.append(f"• Navegador noVNC: {'⏸️ PAUSADO (controle manual)' if paused else '▶️ ATIVO (automático)'}")
+        lines.append("")
+        lines.append("💡 Use o menu ☰ (ou /pendentes, /aplicadas, /pj) — ou me pergunte qualquer coisa aqui no chat!")
+        return "\n".join(lines)
+
+    def _format_pending_human_jobs(self, db: Database, limit: int = 50) -> str:
+        rows = db.list_jobs_by_status_recent([JobStatus.WAITING_HUMAN], limit=limit)
+        if not rows:
+            return "✅ Nenhuma vaga aguardando ação humana no momento!"
+        lines = [f"⏸️ Vagas aguardando ação humana ({len(rows)}):"]
+        for r in rows:
+            link = _compact_url(r.get("apply_url") or r.get("url") or "")
+            reason = _short_reason(r.get("notes") or "Requer revisão manual.", 90)
+            lines.append(
+                f"\n• #{r['id']} — {r['title'][:75]} ({r['company'][:35]})\n"
+                f"  Motivo: {reason}\n"
+                f"  🔗 {link}"
+            )
+        return "\n".join(lines)
+
+    def _format_applied_jobs(self, db: Database, limit: int = 20) -> str:
+        today = db.list_applied_today(tz_name=self.settings.timezone)
+        recent = db.list_recent_applied(limit=limit)
+        if not recent:
+            return "📭 Ainda não há vagas marcadas como aplicadas no banco."
+        today_ids = {int(r["id"]) for r in today}
+        lines = [f"🚀 Vagas aplicadas HOJE: {len(today)} | Recentes (últimas {len(recent)}):"]
+        for r in recent:
+            when = self._format_local_dt(r.get("applied_at") or r.get("updated_at"))
+            badge = "🆕 HOJE" if int(r["id"]) in today_ids else when
+            ch = "E-mail" if r["status"] == JobStatus.APPLIED_EMAIL.value else "Portal"
+            link = _compact_url(r.get("apply_url") or r.get("url") or "")
+            lines.append(
+                f"\n• #{r['id']} [{badge} · {ch}] {r['title'][:70]} ({r['company'][:35]})\n"
+                f"  🔗 {link}"
+            )
+        return "\n".join(lines)
+
+    def _format_pj_jobs(self, db: Database, limit: int = 25) -> str:
+        rows = db.list_jobs_by_status_recent([JobStatus.PJ_MANUAL_REVIEW], limit=limit)
+        if not rows:
+            return "✅ Nenhuma vaga PJ aguardando sua análise manual no momento."
+        lines = [f"⚠️ Vagas PJ para sua análise manual ({len(rows)} — nunca aplicadas automaticamente):"]
+        for r in rows:
+            link = _compact_url(r.get("apply_url") or r.get("url") or "")
+            lines.append(
+                f"\n• #{r['id']} [{r.get('match_score') or 0}% · {(r.get('track') or '').upper()}] "
+                f"{r['title'][:70]} ({r['company'][:35]})\n"
+                f"  🔗 {link}"
+            )
+        return "\n".join(lines)
+
+    def _build_chat_context(self, user_text: str, db: Database) -> str:
+        """Builds a compact, 100% factual SQLite snapshot so the chatbot never hallucinates."""
+        tz = ZoneInfo(self.settings.timezone)
+        now_local = datetime.now(tz)
+        counts = db.get_status_counts()
+        applied_today = db.list_applied_today(tz_name=self.settings.timezone)
+        recent_applied = db.list_recent_applied(limit=15)
+        waiting_human = db.list_jobs_by_status_recent([JobStatus.WAITING_HUMAN], limit=40)
+        pj_jobs = db.list_jobs_by_status_recent([JobStatus.PJ_MANUAL_REVIEW], limit=20)
+        queued = db.list_jobs_by_status_recent([JobStatus.READY_TO_APPLY, JobStatus.READY_TO_RESUME], limit=15)
+        open_qs = db.list_open_questions()
+        rules = db.list_learned_rules()
+        paused = is_manual_control_active(self.settings.data_dir)
+
+        sections: list[str] = [
+            f"DATA/HORA LOCAL (Brasília): {now_local.strftime('%d/%m/%Y %H:%M')}",
+            f"NAVEGADOR noVNC: {'PAUSADO (controle manual)' if paused else 'ATIVO (automático)'}",
+            "CONTAGEM POR STATUS: " + json.dumps(counts, ensure_ascii=False),
+            f"APLICADAS HOJE ({now_local.strftime('%d/%m')}): {len(applied_today)} "
+            f"(portal={sum(1 for r in applied_today if r['status'] == JobStatus.APPLIED_BROWSER.value)}, "
+            f"email={sum(1 for r in applied_today if r['status'] == JobStatus.APPLIED_EMAIL.value)})",
+        ]
+
+        if applied_today:
+            sections.append(
+                "LISTA APLICADAS HOJE:\n"
+                + "\n".join(
+                    f"- #{r['id']} | {self._format_local_dt(r.get('applied_at'))} | {r['status']} | "
+                    f"{r['title']} ({r['company']}) | {_compact_url(r.get('apply_url') or r.get('url') or '')}"
+                    for r in applied_today[:20]
+                )
+            )
+        if recent_applied:
+            sections.append(
+                "TODAS APLICADAS RECENTES:\n"
+                + "\n".join(
+                    f"- #{r['id']} | {self._format_local_dt(r.get('applied_at'))} | {r['status']} | "
+                    f"{r['title']} ({r['company']}) | {_compact_url(r.get('apply_url') or r.get('url') or '')}"
+                    for r in recent_applied[:15]
+                )
+            )
+
+        if waiting_human:
+            sections.append(
+                f"AGUARDANDO_HUMANO ({len(waiting_human)} listadas de {counts.get('AGUARDANDO_HUMANO', len(waiting_human))}):\n"
+                + "\n".join(
+                    f"- #{r['id']} | {r['title']} | {r['company']} | motivo: {_short_reason(r.get('notes') or '', 85)} | "
+                    f"{_compact_url(r.get('apply_url') or r.get('url') or '')}"
+                    for r in waiting_human
+                )
+            )
+
+        if pj_jobs:
+            sections.append(
+                f"ANALISE_MANUAL_PJ ({len(pj_jobs)}):\n"
+                + "\n".join(
+                    f"- #{r['id']} | {r['title']} ({r['company']}) | match={r.get('match_score')}% | "
+                    f"{_compact_url(r.get('apply_url') or r.get('url') or '')}"
+                    for r in pj_jobs
+                )
+            )
+
+        if queued:
+            sections.append(
+                f"NA FILA PARA APLICAR ({len(queued)}):\n"
+                + "\n".join(f"- #{r['id']} | {r['status']} | {r['title']} ({r['company']})" for r in queued)
+            )
+
+        if open_qs:
+            sections.append(
+                f"PERGUNTAS ABERTAS (#Q) ({len(open_qs)}):\n"
+                + "\n".join(f"- #Q{q.id} (vaga #{q.job_id} {q.job_title}): {q.question_text}" for q in open_qs[:15])
+            )
+
+        if rules:
+            sections.append(
+                f"REGRAS APRENDIDAS ({len(rules)}):\n"
+                + "\n".join(f"- [{r['rule_type']}] {r['rule_value']} ({_short_reason(r.get('reason') or '', 60)})" for r in rules[:12])
+            )
+
+        # Specific job IDs mentioned by user (e.g. "#423" or "vaga 426")
+        mentioned_ids = [int(m) for m in JOB_ID_MENTION_RE.findall(user_text or "")][:6]
+        if mentioned_ids:
+            detail_lines = []
+            for jid in mentioned_ids:
+                row = db.get_job(jid)
+                if row:
+                    detail_lines.append(
+                        f"- #{row['id']} | status={row['status']} | {row['title']} ({row['company']}) | "
+                        f"source={row.get('source')} | mode={row.get('work_mode')} | contract={row.get('contract_type')} | "
+                        f"match={row.get('match_score')}% ({row.get('track')}) | "
+                        f"match_reason={_short_reason(row.get('match_reason') or '', 120)} | "
+                        f"notes={_short_reason(row.get('notes') or '', 160)} | "
+                        f"url={_compact_url(row.get('apply_url') or row.get('url') or '')}"
+                    )
+            if detail_lines:
+                sections.append("DETALHES DAS VAGAS CITADAS:\n" + "\n".join(detail_lines))
+
+        lower_q = (user_text or "").lower()
+        if any(k in lower_q for k in ("descart", "rejeit", "recus", "fora do perfil", "por que", "pq")):
+            rejected = db.list_jobs_by_status_recent([JobStatus.REJECTED], limit=15)
+            if rejected:
+                sections.append(
+                    "ÚLTIMAS VAGAS DESCARTADAS (15 mais recentes):\n"
+                    + "\n".join(
+                        f"- #{r['id']} | {r['title']} ({r['company']}) | motivo: "
+                        f"{_short_reason(r.get('notes') or r.get('match_reason') or '', 100)}"
+                        for r in rejected
+                    )
+                )
+
+        # Keyword search across the whole jobs table for company/tech queries
+        tokens = [
+            tok for tok in re.findall(r"[a-zA-ZÀ-ÿ0-9#+.\-]{3,}", lower_q)
+            if tok not in _CHAT_STOPWORDS and not tok.isdigit()
+        ]
+        found_map: dict[int, dict[str, Any]] = {}
+        for tok in tokens[:3]:
+            for row in db.search_jobs(tok, limit=6):
+                found_map[int(row["id"])] = row
+        if found_map:
+            sections.append(
+                "RESULTADOS DE BUSCA NO BANCO POR PALAVRAS DA PERGUNTA:\n"
+                + "\n".join(
+                    f"- #{r['id']} | {r['status']} | {r['title']} ({r['company']}) | "
+                    f"motivo/notas: {_short_reason(r.get('notes') or r.get('match_reason') or '', 100)} | "
+                    f"{_compact_url(r.get('apply_url') or r.get('url') or '')}"
+                    for r in list(found_map.values())[:12]
+                )
+            )
+
+        return "\n\n".join(sections)
+
+    def _deterministic_chat_reply(self, user_text: str, db: Database) -> str:
+        """Fast, 100% offline fallback if Gemini is unavailable or rate-limited."""
+        low = (user_text or "").lower()
+
+        mentioned_ids = [int(m) for m in JOB_ID_MENTION_RE.findall(user_text or "")]
+        if mentioned_ids:
+            parts = []
+            for jid in mentioned_ids[:4]:
+                row = db.get_job(jid)
+                if not row:
+                    parts.append(f"❌ Vaga #{jid} não encontrada no banco.")
+                    continue
+                link = _compact_url(row.get("apply_url") or row.get("url") or "")
+                parts.append(
+                    f"📌 Vaga #{row['id']} — {row['title']} ({row['company']})\n"
+                    f"• Status: {row['status']}\n"
+                    f"• Match: {row.get('match_score') or 0}% ({(row.get('track') or '-').upper()}) | "
+                    f"{row.get('work_mode') or '-'} | {row.get('contract_type') or '-'}\n"
+                    f"• Motivo/Notas: {row.get('notes') or row.get('match_reason') or 'Sem observações.'}\n"
+                    f"• Link: {link}"
+                )
+            return "\n\n".join(parts)
+
+        if any(k in low for k in ("aguardando", "humano", "pendente", "em aberto", "abertas")):
+            return self._format_pending_human_jobs(db)
+        if any(k in low for k in ("aplicad", "enviad", "mandou", "hoje", "quantas")):
+            return self._format_status_report(db)
+        if re.search(r"\bpj\b", low):
+            return self._format_pj_jobs(db)
+        if any(k in low for k in ("descart", "rejeit")):
+            rejected = db.list_jobs_by_status_recent([JobStatus.REJECTED], limit=12)
+            if not rejected:
+                return "Nenhuma vaga descartada registrada."
+            lines = [f"🗑️ Últimas {len(rejected)} vagas descartadas:"]
+            for r in rejected:
+                reason = _short_reason(r.get("notes") or r.get("match_reason") or "Fora do perfil", 95)
+                lines.append(f"• #{r['id']} — {r['title'][:60]} ({r['company'][:30]})\n  Motivo: {reason}")
+            return "\n".join(lines)
+        if "pergunta" in low:
+            open_qs = db.list_open_questions()
+            if not open_qs:
+                return "✅ Nenhuma pergunta #Q pendente no momento!"
+            return "\n".join(
+                [f"❓ Perguntas abertas ({len(open_qs)}):"]
+                + [f"• #Q{q.id} ({q.job_title[:45]}): {q.question_text[:100]}" for q in open_qs[:10]]
+            )
+
+        # Try keyword search across jobs
+        tokens = [
+            tok for tok in re.findall(r"[a-zA-ZÀ-ÿ0-9#+.\-]{3,}", low)
+            if tok not in _CHAT_STOPWORDS and not tok.isdigit()
+        ]
+        for tok in tokens[:2]:
+            hits = db.search_jobs(tok, limit=8)
+            if hits:
+                lines = [f"🔎 Encontrei {len(hits)} vaga(s) relacionadas a \"{tok}\":"]
+                for r in hits:
+                    link = _compact_url(r.get("apply_url") or r.get("url") or "")
+                    lines.append(
+                        f"• #{r['id']} [{r['status']}] {r['title'][:60]} ({r['company'][:30]})\n"
+                        f"  {_short_reason(r.get('notes') or r.get('match_reason') or '', 85)}\n"
+                        f"  🔗 {link}"
+                    )
+                return "\n".join(lines)
+
+        return (
+            "🤖 Aqui está o resumo atual (estou sem resposta da IA neste segundo, usando consulta direta ao banco):\n\n"
+            + self._format_status_report(db)
+        )
+
+    def _handle_chatbot_message(
+        self,
+        text: str,
+        db: Database,
+        llm: Any | None,
+        reply_to: int | None,
+    ) -> None:
+        """
+        Read-only conversational chatbot grounded 100% in SQLite.
+        Never mutates qa_learned or job statuses (safe against accidental form-answer hijacking).
+        """
+        self.send_chat_action("typing")
+        reply: str | None = None
+
+        if llm is not None and getattr(llm, "is_available", False):
+            try:
+                context_blob = self._build_chat_context(text, db)
+                history_lines = []
+                for prev_u, prev_a in self._chat_history[-6:]:
+                    history_lines.append(f"Usuário: {prev_u}\nAssistente: {prev_a}")
+                history_block = "\n---\n".join(history_lines)
+
+                system_prompt = (
+                    "Você é o Vaga-Agent, assistente pessoal 24/7 de candidaturas a vagas do Renan no Telegram.\n"
+                    "REGRAS OBRIGATÓRIAS:\n"
+                    "1. Responda em português do Brasil, de forma clara, direta, amigável e organizada.\n"
+                    "2. Use EXCLUSIVAMENTE os dados reais fornecidos em 'DADOS REAIS DO BANCO SQLITE'. "
+                    "NUNCA invente vagas, IDs, contagens, empresas, motivos ou links.\n"
+                    "3. Você está em modo somente-leitura pelo chat: nunca diga que alterou, descartou ou aplicou uma vaga "
+                    "por esta mensagem. Para responder uma pergunta #Q aberta, lembre o usuário de usar o botão 💬 Responder ou `#Q<n> resposta`.\n"
+                    "4. Quando o usuário pedir para listar vagas (ex.: as aguardando humano), liste com #ID, título, empresa, "
+                    "motivo bem resumido e link (pode agrupar por categoria se facilitar a leitura, sem omitir itens).\n"
+                    "5. Use texto limpo com bullets e emojis leves (sem tabelas Markdown complexas que quebram no Telegram)."
+                )
+                user_prompt = f"=== DADOS REAIS DO BANCO SQLITE ===\n{context_blob}\n"
+                if history_block:
+                    user_prompt += f"\n=== HISTÓRICO RECENTE DO CHAT ===\n{history_block}\n"
+                user_prompt += f"\n=== PERGUNTA DO RENAN ===\n{text}"
+
+                reply = llm.complete_text(
+                    system_prompt,
+                    user_prompt,
+                    temperature=0.2,
+                    max_output_tokens=2200,
+                )
+            except Exception as exc:
+                logger.warning("Telegram chatbot LLM call failed, using deterministic fallback: %s", exc)
+                reply = None
+
+        if not reply or not reply.strip():
+            reply = self._deterministic_chat_reply(text, db)
+
+        self.send_long_text(reply, reply_to_message_id=reply_to)
+        self._chat_history.append((text[:300], reply[:600]))
+        if len(self._chat_history) > 6:
+            self._chat_history = self._chat_history[-6:]
+
+    def _handle_command(
+        self,
+        text: str,
+        db: Database,
+        reply_to: int | None,
+        reporter: Any | None = None,
+    ) -> None:
         cmd = text.split()[0].lower().split("@")[0]
         if cmd == "/status":
-            with db._connect() as conn:
-                rows = conn.execute("SELECT status, COUNT(*) AS c FROM jobs GROUP BY status").fetchall()
-            open_qs = db.list_open_questions()
-            learned_rules = db.list_learned_rules()
-            paused = is_manual_control_active(self.settings.data_dir)
-            lines = ["📊 Status do Vaga-Agent 24/7:"]
-            for r in rows:
-                lines.append(f"• {r['status']}: {r['c']}")
-            lines.append(f"• Perguntas abertas (#Q): {len(open_qs)}")
-            lines.append(f"• Regras aprendidas por feedback: {len(learned_rules)}")
-            lines.append(f"• Navegador noVNC: {'⏸️ PAUSADO (controle manual)' if paused else '▶️ ATIVO (automático)'}")
-            self.send_text_with_id("\n".join(lines), reply_to_message_id=reply_to)
+            self.send_long_text(self._format_status_report(db), reply_to_message_id=reply_to)
+        elif cmd == "/pendentes":
+            self.send_long_text(self._format_pending_human_jobs(db), reply_to_message_id=reply_to)
+        elif cmd == "/aplicadas":
+            self.send_long_text(self._format_applied_jobs(db), reply_to_message_id=reply_to)
+        elif cmd == "/pj":
+            self.send_long_text(self._format_pj_jobs(db), reply_to_message_id=reply_to)
+        elif cmd == "/relatorio":
+            if reporter is not None:
+                self.send_chat_action("typing")
+                try:
+                    reporter.send_daily_report()
+                except Exception as exc:
+                    self.send_text_with_id(f"❌ Erro ao gerar relatório: {exc}", reply_to_message_id=reply_to)
+            else:
+                self.send_text_with_id(
+                    "⚠️ Gerador de relatório indisponível neste modo. Rode `vaga-agent send-report` no servidor.",
+                    reply_to_message_id=reply_to,
+                )
         elif cmd == "/perguntas":
             open_qs = db.list_open_questions()
             if not open_qs:
                 self.send_text_with_id("✅ Nenhuma pergunta pendente no momento!", reply_to_message_id=reply_to)
             else:
                 lines = [f"❓ Perguntas abertas ({len(open_qs)}):"]
-                for q in open_qs[:10]:
+                for q in open_qs[:15]:
                     lines.append(f"• #Q{q.id} ({q.job_title[:40]}): {q.question_text[:90]}")
-                lines.append("\nResponda com `#Q<número> sua resposta` ou responda direto à mensagem original.")
-                self.send_text_with_id("\n".join(lines), reply_to_message_id=reply_to)
+                lines.append("\nResponda com `#Q<número> sua resposta` ou clique em 💬 Responder na pergunta original.")
+                self.send_long_text("\n".join(lines), reply_to_message_id=reply_to)
         elif cmd == "/melhorias":
             imps = db.list_recent_improvements(limit=8)
             rules = db.list_learned_rules()
@@ -645,7 +1130,7 @@ class TelegramService:
                     lines.append(f"• #F{it['id']} ({tag} · {it['job_title'][:35]}): {it['improvement_applied'][:110]}")
             if not rules and not imps:
                 lines.append("Ainda não há feedbacks analisados. Quando clicar em '❌ Não deu certo' e justificar, as melhorias aparecem aqui!")
-            self.send_text_with_id("\n".join(lines), reply_to_message_id=reply_to)
+            self.send_long_text("\n".join(lines), reply_to_message_id=reply_to)
         elif cmd == "/pausar":
             set_manual_control(self.settings.data_dir, True, "paused via Telegram /pausar")
             self.send_text_with_id(
@@ -661,12 +1146,20 @@ class TelegramService:
             )
         elif cmd in ("/ajuda", "/help", "/start"):
             self.send_text_with_id(
-                "🤖 Comandos do Vaga-Agent:\n"
-                "• /status — resumo de vagas e fila\n"
+                "🤖 Comandos do Vaga-Agent (também no menu ☰):\n"
+                "• /status — resumo com vagas aplicadas HOJE + fila geral\n"
+                "• /pendentes — listar vagas aguardando ação humana\n"
+                "• /aplicadas — ver vagas aplicadas hoje e recentes\n"
+                "• /pj — ver vagas PJ separadas para análise\n"
                 "• /perguntas — listar perguntas #Q abertas\n"
-                "• /melhorias — ver melhorias aprendidas com seus feedbacks\n"
+                "• /melhorias — ver regras aprendidas com seus feedbacks\n"
+                "• /relatorio — gerar e enviar o relatório diário agora\n"
                 "• /pausar — pausar a IA no noVNC para você usar\n"
                 "• /retomar — devolver o noVNC para a IA\n\n"
-                "💬 Nos alertas de ação humana, use os botões ✅ Deu certo / ❌ Não deu certo para o agente evoluir sozinho!",
+                "💬 Modo Chatbot: pode perguntar direto em texto livre aqui! Ex.:\n"
+                "• \"quais são as vagas aguardando humano?\"\n"
+                "• \"quantas você aplicou hoje?\"\n"
+                "• \"por que a vaga #423 parou?\"\n\n"
+                "✍️ Para responder perguntas de formulários (#Q), continue usando o botão 💬 Responder ou `#Q<n> resposta`.",
                 reply_to_message_id=reply_to,
             )

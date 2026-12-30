@@ -142,16 +142,23 @@ class VagaOrchestrator:
     def _telegram_long_poll_worker(self) -> None:
         """
         Dedicated real-time Telegram listener thread (long-polling timeout=20s).
-        Responds to inline buttons (`Entre 8 e 9`, `💬 Responder`, `✅ Deu certo`, `❌ Não deu certo`,
-        `/status`, `/pausar`) in <300ms EVEN WHILE Chromium/Gupy is running!
+        Registers the native `☰` menu commands on startup and responds to inline buttons,
+        slash commands, and natural-language chatbot questions in real time even while
+        Chromium/Gupy is running!
         """
         logger.info("Started dedicated real-time Telegram long-polling thread.")
+        try:
+            self.telegram.register_bot_commands()
+        except Exception as exc:
+            logger.warning("Failed to register Telegram menu commands on startup: %s", exc)
         while True:
             try:
                 resolved = self.telegram.poll_qa_replies(
                     self.db,
                     self.qa,
                     feedback_analyzer=self.feedback_analyzer,
+                    llm=self.llm,
+                    reporter=self.reporter,
                     poll_timeout=20,
                 )
                 if resolved:
@@ -184,7 +191,13 @@ class VagaOrchestrator:
     def poll_telegram_replies(self) -> list[dict[str, Any]]:
         if not self.telegram.is_configured:
             return []
-        resolved = self.telegram.poll_qa_replies(self.db, self.qa, feedback_analyzer=self.feedback_analyzer)
+        resolved = self.telegram.poll_qa_replies(
+            self.db,
+            self.qa,
+            feedback_analyzer=self.feedback_analyzer,
+            llm=self.llm,
+            reporter=self.reporter,
+        )
         if resolved:
             logger.info("Resolved %d Q&A Telegram replies; triggering async resume", len(resolved))
             self._trigger_async_apply()
@@ -196,7 +209,13 @@ class VagaOrchestrator:
             []
             if self._tg_thread_started
             else (
-                self.telegram.poll_qa_replies(self.db, self.qa, feedback_analyzer=self.feedback_analyzer)
+                self.telegram.poll_qa_replies(
+                    self.db,
+                    self.qa,
+                    feedback_analyzer=self.feedback_analyzer,
+                    llm=self.llm,
+                    reporter=self.reporter,
+                )
                 if self.telegram.is_configured
                 else []
             )

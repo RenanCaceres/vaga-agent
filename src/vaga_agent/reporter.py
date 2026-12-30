@@ -130,6 +130,6 @@ class DailyReporter:
         if self.email.is_configured and self.settings.notify_via_email:
             self.email.send_daily_report_email(rep["subject"], rep["html"], rep["plain"])
         if self.telegram and self.telegram.is_configured:
-            self.telegram.send_text(rep["plain"])
+            self.telegram.send_long_text(rep["plain"])
         logger.info("Daily report generated at %s (%s)", rep["report_file"], rep["counts"])
         return rep

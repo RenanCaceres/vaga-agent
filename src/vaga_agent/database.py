@@ -296,6 +296,78 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def list_jobs_by_status_recent(self, statuses: list[JobStatus], limit: int = 50) -> list[dict[str, Any]]:
+        placeholders = ",".join("?" for _ in statuses)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM jobs
+                WHERE status IN ({placeholders})
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                [*[s.value for s in statuses], limit],
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_status_counts(self) -> dict[str, int]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT status, COUNT(*) AS c FROM jobs GROUP BY status").fetchall()
+            return {str(r["status"]): int(r["c"]) for r in rows}
+
+    def list_applied_today(
+        self,
+        day_prefix: str | None = None,
+        tz_name: str = "America/Sao_Paulo",
+    ) -> list[dict[str, Any]]:
+        start_utc, end_utc = self._local_day_utc_bounds(day_prefix, tz_name)
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM jobs
+                WHERE status IN (?, ?)
+                  AND applied_at >= ? AND applied_at < ?
+                ORDER BY applied_at DESC, id DESC
+                """,
+                (JobStatus.APPLIED_BROWSER.value, JobStatus.APPLIED_EMAIL.value, start_utc, end_utc),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_recent_applied(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM jobs
+                WHERE status IN (?, ?)
+                ORDER BY COALESCE(applied_at, updated_at) DESC, id DESC
+                LIMIT ?
+                """,
+                (JobStatus.APPLIED_BROWSER.value, JobStatus.APPLIED_EMAIL.value, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def search_jobs(self, query: str, limit: int = 15) -> list[dict[str, Any]]:
+        clean = (query or "").strip()
+        if not clean:
+            return []
+        like = f"%{clean.lower()}%"
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM jobs
+                WHERE lower(title) LIKE ?
+                   OR lower(company) LIKE ?
+                   OR lower(COALESCE(notes, '')) LIKE ?
+                   OR lower(COALESCE(match_reason, '')) LIKE ?
+                   OR lower(COALESCE(apply_url, '')) LIKE ?
+                   OR lower(COALESCE(source, '')) LIKE ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (like, like, like, like, like, like, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     @staticmethod
     def _local_day_utc_bounds(day_iso: str | None, tz_name: str = "America/Sao_Paulo") -> tuple[str, str]:
         tz = ZoneInfo(tz_name)

@@ -45,12 +45,18 @@ class LLMClient:
             return True
         return False
 
-    def complete_text(self, system_prompt: str, user_prompt: str, temperature: float = 0.2) -> str | None:
+    def complete_text(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float = 0.2,
+        max_output_tokens: int = 1200,
+    ) -> str | None:
         if not self.is_available:
             return None
         try:
             if self.settings.llm_provider == "gemini":
-                return self._call_gemini(system_prompt, user_prompt, temperature)
+                return self._call_gemini(system_prompt, user_prompt, temperature, max_output_tokens=max_output_tokens)
             if self.settings.llm_provider == "openai":
                 return self._call_openai(system_prompt, user_prompt, temperature)
         except Exception as exc:
@@ -67,7 +73,13 @@ class LLMClient:
             return None
         return _extract_json_block(raw)
 
-    def _call_gemini(self, system_prompt: str, user_prompt: str, temperature: float) -> str:
+    def _call_gemini(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float,
+        max_output_tokens: int = 1200,
+    ) -> str:
         # Gentle pacing to stay within Gemini free-tier RPM limits
         elapsed = time.monotonic() - self._last_call_ts
         if elapsed < 1.5:
@@ -82,7 +94,7 @@ class LLMClient:
         payload = {
             "system_instruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-            "generationConfig": {"temperature": temperature, "maxOutputTokens": 1200},
+            "generationConfig": {"temperature": temperature, "maxOutputTokens": max_output_tokens},
         }
         last_err: Exception | None = None
         got_rate_limit = False
