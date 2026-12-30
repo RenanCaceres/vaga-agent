@@ -184,45 +184,47 @@ class WAHAReadOnlyClient:
             self.headers["X-Api-Key"] = api_key
 
     def list_groups(self) -> list[dict[str, str]]:
-        """Returns normalized list of WhatsApp groups (`@g.us`) and channels (`@newsletter`) from WAHA."""
+        """
+        Returns normalized list of ALL WhatsApp groups (`@g.us`, including Community sub-groups)
+        and channels (`@newsletter`) by merging `/groups`, `/chats?limit=500`, and `/channels`.
+        """
         out: list[dict[str, str]] = []
         seen: set[str] = set()
-        with httpx.Client(timeout=20.0, headers=self.headers) as client:
-            # 1. Groups (@g.us)
-            raw_list: list[Any] = []
-            for path in (f"/api/{self.session}/groups", f"/api/{self.session}/chats"):
+        with httpx.Client(timeout=25.0, headers=self.headers) as client:
+            # 1. Merge BOTH /groups AND /chats?limit=500 (Community sub-groups often appear only in /chats!)
+            for path, params in (
+                (f"/api/{self.session}/groups", {"limit": 200}),
+                (f"/api/{self.session}/chats", {"limit": 500}),
+            ):
                 try:
-                    resp = client.get(f"{self.base_url}{path}")
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        if isinstance(data, list):
-                            raw_list = data
-                            break
-                        if isinstance(data, dict):
-                            raw_list = list(data.values())
-                            break
+                    resp = client.get(f"{self.base_url}{path}", params=params)
+                    if resp.status_code != 200:
+                        continue
+                    data = resp.json()
+                    raw_list = list(data.values()) if isinstance(data, dict) else (data if isinstance(data, list) else [])
                 except Exception as exc:
                     logger.debug("WAHA %s failed: %s", path, exc)
+                    continue
 
-            for item in raw_list:
-                if not isinstance(item, dict):
-                    continue
-                raw_id = item.get("id") or item.get("JID") or ""
-                if isinstance(raw_id, dict):
-                    raw_id = raw_id.get("_serialized") or ""
-                chat_id = str(raw_id).strip()
-                if not (chat_id.endswith("@g.us") or chat_id.endswith("@newsletter")) or chat_id in seen:
-                    continue
-                name = str(
-                    item.get("subject")
-                    or item.get("name")
-                    or item.get("Name")
-                    or (item.get("groupMetadata") or {}).get("subject")
-                    or chat_id
-                ).strip()
-                seen.add(chat_id)
-                kind = "channel" if chat_id.endswith("@newsletter") else "group"
-                out.append({"id": chat_id, "name": name, "kind": kind})
+                for item in raw_list:
+                    if not isinstance(item, dict):
+                        continue
+                    raw_id = item.get("id") or item.get("JID") or ""
+                    if isinstance(raw_id, dict):
+                        raw_id = raw_id.get("_serialized") or ""
+                    chat_id = str(raw_id).strip()
+                    if not (chat_id.endswith("@g.us") or chat_id.endswith("@newsletter")) or chat_id in seen:
+                        continue
+                    name = str(
+                        item.get("subject")
+                        or item.get("name")
+                        or item.get("Name")
+                        or (item.get("groupMetadata") or {}).get("subject")
+                        or chat_id
+                    ).strip()
+                    seen.add(chat_id)
+                    kind = "channel" if chat_id.endswith("@newsletter") else "group"
+                    out.append({"id": chat_id, "name": name, "kind": kind})
 
             # 2. Channels / Newsletters (@newsletter) via dedicated /channels endpoint
             try:
