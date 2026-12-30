@@ -120,14 +120,21 @@ def test_whatsapp_jobs_only_extracts_gupy_link():
 
 
 def test_waha_group_matching_by_name_and_chat_id():
-    from vaga_agent.collectors.whatsapp_groups import match_waha_group
+    from vaga_agent.collectors.whatsapp_groups import _extract_channel_invite_code, match_waha_group
 
     waha_groups = [
-        {"id": "1203630001@g.us", "name": "🚀 Vagas de TI — Brasil"},
-        {"id": "1203630002@g.us", "name": "Comunidade Dev PR (Fórum)"},
+        {"id": "1203630001@g.us", "name": "🚀 Vagas de TI — Brasil", "kind": "group"},
+        {"id": "1203630002@g.us", "name": "Comunidade Dev PR (Fórum)", "kind": "group"},
+        {"id": "1203639999@newsletter", "name": "Canal Vagas Tech BR", "kind": "channel"},
     ]
     m1 = match_waha_group({"name": "Vagas de TI"}, waha_groups)
     assert m1 is not None and m1["id"] == "1203630001@g.us"
 
     m2 = match_waha_group({"chat_id": "1203630002@g.us", "name": "Qualquer"}, waha_groups)
     assert m2 is not None and m2["id"] == "1203630002@g.us"
+
+    m3 = match_waha_group({"name": "Canal Vagas Tech BR"}, waha_groups)
+    assert m3 is not None and m3["id"] == "1203639999@newsletter"
+
+    m4 = match_waha_group({"name": "Meu Canal", "invite_url": "https://whatsapp.com/channel/0029VaAbCdEf123"}, waha_groups)
+    assert m4 is not None and _extract_channel_invite_code(m4["invite_url"]) == "0029VaAbCdEf123"

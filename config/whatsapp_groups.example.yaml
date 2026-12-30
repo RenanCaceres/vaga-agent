@@ -1,9 +1,12 @@
 # ==============================================================================
-# WHATSAPP GROUPS (EXEMPLO) — Copie para config/whatsapp_groups.yaml
+# WHATSAPP GROUPS & CHANNELS (EXEMPLO) — Copie para config/whatsapp_groups.yaml
 #
-# Modos suportados por grupo:
-#   - "jobs_only": grupo focado só em divulgação de vagas
+# Modos suportados:
+#   - "jobs_only": grupo ou canal focado só em divulgação de vagas
 #   - "forum":     grupo com bate-papo + vagas misturadas (usa filtro + Gemini AI)
+#
+# Para descobrir nomes exatos e IDs (@g.us / @newsletter) via WAHA:
+#   docker compose exec vaga-agent vaga-agent waha-groups
 # ==============================================================================
 
 enabled: false
@@ -12,8 +15,13 @@ max_messages_per_group: 25
 groups:
   - name: "Nome Exato do Grupo de Vagas"
     mode: "jobs_only"
-    track_hint: "backend"
 
   - name: "Nome Exato do Grupo Fórum"
     mode: "forum"
-    track_hint: "data"
+
+# Canais do WhatsApp (funciona por nome, chat_id @newsletter ou link do canal!)
+channels:
+  - name: "Nome do Canal de Vagas"
+    # Opcional: pode informar chat_id ("123456@newsletter") OU o link público do canal:
+    # invite_url: "https://whatsapp.com/channel/0029VaXXXXXXXX"
+    mode: "jobs_only"

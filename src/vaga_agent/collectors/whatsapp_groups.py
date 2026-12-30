@@ -184,11 +184,11 @@ class WAHAReadOnlyClient:
             self.headers["X-Api-Key"] = api_key
 
     def list_groups(self) -> list[dict[str, str]]:
-        """Returns normalized list of {'id': '...@g.us', 'name': '...'} from WAHA."""
+        """Returns normalized list of WhatsApp groups (`@g.us`) and channels (`@newsletter`) from WAHA."""
         out: list[dict[str, str]] = []
         seen: set[str] = set()
         with httpx.Client(timeout=20.0, headers=self.headers) as client:
-            # Try dedicated /groups endpoint first, fallback to /chats filtering @g.us
+            # 1. Groups (@g.us)
             raw_list: list[Any] = []
             for path in (f"/api/{self.session}/groups", f"/api/{self.session}/chats"):
                 try:
@@ -199,60 +199,120 @@ class WAHAReadOnlyClient:
                             raw_list = data
                             break
                         if isinstance(data, dict):
-                            # Some WAHA engines return {id: group_obj} map
                             raw_list = list(data.values())
                             break
                 except Exception as exc:
                     logger.debug("WAHA %s failed: %s", path, exc)
 
-        for item in raw_list:
-            if not isinstance(item, dict):
-                continue
-            raw_id = item.get("id") or item.get("JID") or ""
-            if isinstance(raw_id, dict):
-                raw_id = raw_id.get("_serialized") or ""
-            chat_id = str(raw_id).strip()
-            if not chat_id.endswith("@g.us") or chat_id in seen:
-                continue
-            name = str(
-                item.get("subject")
-                or item.get("name")
-                or item.get("Name")
-                or (item.get("groupMetadata") or {}).get("subject")
-                or chat_id
-            ).strip()
-            seen.add(chat_id)
-            out.append({"id": chat_id, "name": name})
+            for item in raw_list:
+                if not isinstance(item, dict):
+                    continue
+                raw_id = item.get("id") or item.get("JID") or ""
+                if isinstance(raw_id, dict):
+                    raw_id = raw_id.get("_serialized") or ""
+                chat_id = str(raw_id).strip()
+                if not (chat_id.endswith("@g.us") or chat_id.endswith("@newsletter")) or chat_id in seen:
+                    continue
+                name = str(
+                    item.get("subject")
+                    or item.get("name")
+                    or item.get("Name")
+                    or (item.get("groupMetadata") or {}).get("subject")
+                    or chat_id
+                ).strip()
+                seen.add(chat_id)
+                kind = "channel" if chat_id.endswith("@newsletter") else "group"
+                out.append({"id": chat_id, "name": name, "kind": kind})
+
+            # 2. Channels / Newsletters (@newsletter) via dedicated /channels endpoint
+            try:
+                resp = client.get(f"{self.base_url}/api/{self.session}/channels")
+                if resp.status_code == 200:
+                    channels_data = resp.json()
+                    if isinstance(channels_data, list):
+                        for ch in channels_data:
+                            if not isinstance(ch, dict):
+                                continue
+                            cid = str(ch.get("id") or "").strip()
+                            if not cid or cid in seen:
+                                continue
+                            cname = str(ch.get("name") or ch.get("subject") or cid).strip()
+                            seen.add(cid)
+                            out.append({"id": cid, "name": cname, "kind": "channel"})
+            except Exception as exc:
+                logger.debug("WAHA /channels failed (engine may not support channels): %s", exc)
+
         return out
 
-    def get_group_messages(self, chat_id: str, limit: int = 25) -> list[str]:
-        """Fetches recent message texts from a WhatsApp group via WAHA (read-only)."""
-        encoded_id = quote(chat_id, safe="")
-        url = f"{self.base_url}/api/{self.session}/chats/{encoded_id}/messages"
+    def get_group_messages(self, chat_id: str, limit: int = 25, invite_url: str = "") -> list[str]:
+        """
+        Fetches recent message texts from a WhatsApp group (`@g.us`) OR channel (`@newsletter` / invite code)
+        via WAHA in strictly read-only mode.
+        """
+        raw_msgs: list[Any] = []
+        invite_code = _extract_channel_invite_code(invite_url or chat_id)
+        is_channel = chat_id.endswith("@newsletter") or bool(invite_code)
+
+        candidate_urls: list[str] = []
+        if is_channel:
+            ch_key = quote(invite_code or chat_id, safe="")
+            candidate_urls.append(f"{self.base_url}/api/{self.session}/channels/{ch_key}/messages/preview")
+        if chat_id:
+            encoded_id = quote(chat_id, safe="")
+            candidate_urls.append(f"{self.base_url}/api/{self.session}/chats/{encoded_id}/messages")
+
+        last_err: Exception | None = None
         with httpx.Client(timeout=25.0, headers=self.headers) as client:
-            resp = client.get(url, params={"limit": limit, "downloadMedia": "false"})
-            resp.raise_for_status()
-            raw_msgs = resp.json()
+            for url in candidate_urls:
+                try:
+                    resp = client.get(url, params={"limit": limit, "downloadMedia": "false"})
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        if isinstance(data, list):
+                            raw_msgs = data
+                            break
+                        if isinstance(data, dict) and isinstance(data.get("messages"), list):
+                            raw_msgs = data["messages"]
+                            break
+                except Exception as exc:
+                    last_err = exc
+                    logger.debug("WAHA messages endpoint %s failed: %s", url, exc)
+
+        if not raw_msgs and last_err is not None:
+            raise last_err
 
         texts: list[str] = []
-        if not isinstance(raw_msgs, list):
-            return texts
         for m in raw_msgs:
             if not isinstance(m, dict):
                 continue
-            body = str(m.get("body") or "").strip()
+            # Channel preview responses sometimes nest message fields under {"message": {...}}
+            inner = m.get("message") if isinstance(m.get("message"), dict) else m
+            body = str(inner.get("body") or inner.get("text") or m.get("body") or "").strip()
             if not body:
-                # Some media messages store text in _data.caption
-                data_obj = m.get("_data") or {}
+                data_obj = inner.get("_data") or m.get("_data") or {}
                 if isinstance(data_obj, dict):
-                    body = str(data_obj.get("caption") or "").strip()
+                    body = str(data_obj.get("caption") or data_obj.get("body") or "").strip()
             if body:
                 texts.append(body)
         return texts
 
 
+def _extract_channel_invite_code(raw: str) -> str:
+    m = re.search(r"whatsapp\.com/channel/([A-Za-z0-9_\-]+)", raw or "", re.IGNORECASE)
+    return m.group(1) if m else ""
+
+
 def match_waha_group(configured_group: dict[str, Any], waha_groups: list[dict[str, str]]) -> dict[str, str] | None:
-    """Matches a configured YAML group entry by explicit chat_id or normalized name."""
+    """Matches a configured YAML group/channel entry by invite_url, explicit chat_id, or normalized name."""
+    invite_url = str(configured_group.get("invite_url") or configured_group.get("url") or "").strip()
+    if invite_url:
+        return {
+            "id": str(configured_group.get("chat_id") or ""),
+            "name": str(configured_group.get("name") or "Canal WhatsApp"),
+            "invite_url": invite_url,
+            "kind": "channel",
+        }
+
     target_id = str(configured_group.get("chat_id") or "").strip()
     if target_id:
         for g in waha_groups:
@@ -297,7 +357,7 @@ class WhatsAppGroupsCollector(BaseCollector):
         if not cfg.get("enabled", False):
             return []
 
-        groups = cfg.get("groups") or []
+        groups = list(cfg.get("groups") or []) + list(cfg.get("channels") or [])
         if not groups:
             return []
 
@@ -327,7 +387,11 @@ class WhatsAppGroupsCollector(BaseCollector):
                 logger.warning("WAHA group '%s' not found (run `vaga-agent waha-groups` to check exact names)", grp.get("name"))
                 continue
             try:
-                messages = client.get_group_messages(matched["id"], limit=max_msgs)
+                messages = client.get_group_messages(
+                    matched.get("id", ""),
+                    limit=max_msgs,
+                    invite_url=matched.get("invite_url", ""),
+                )
                 for msg_text in messages:
                     jp = parse_whatsapp_job_message(
                         group_name=matched["name"],
