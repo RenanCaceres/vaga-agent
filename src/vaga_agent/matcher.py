@@ -383,7 +383,7 @@ class JobMatcher:
             if FOREIGN_LOCATION_PATTERN.search(_strip_accents(main_content[:1500]).lower()) and not re.search(r"\b(clt|r\$\s*\d)\b", main_content[:1500], re.IGNORECASE):
                 return JobStatus.REJECTED, "Página ao vivo indica vaga internacional / empresa estrangeira em USD."
 
-        # Check live page work mode (Hybrid / Presencial) against allowed local region!
+        # Check live page work mode (Hybrid / Presencial / Distant city without Remote) against allowed local region!
         # Inspect header/summary (first 1800 chars) so "Outras vagas similares" sidebar doesn't pollute mode!
         header_text = page_text[:1800]
         header_norm = _strip_accents(f"{job_title}\n{page_url}\n{header_text}").lower()
@@ -400,6 +400,16 @@ class JobMatcher:
                 JobStatus.REJECTED,
                 "Página ao vivo confirmou vaga Presencial fora da região permitida (Cornélio Procópio ≤ 50 km, Londrina, Cambé).",
             )
+        # Even if the page doesn't write the word "Presencial" (e.g., BTG Pactual showing "São Paulo" + office),
+        # reject if header lists a distant city without ANY remote/home-office signal!
+        if live_mode != WorkMode.REMOTE and only_local_onsite and not self._is_within_hybrid_50km(header_norm):
+            if not REMOTE_PATTERN.search(page_text[:4000]):
+                city_hit = DISTANT_BR_CITY_URL_PATTERN.search(header_norm)
+                if city_hit:
+                    return (
+                        JobStatus.REJECTED,
+                        f"Página ao vivo indica vaga local em outra cidade ({city_hit.group(1).title()}) sem indicação de trabalho remoto.",
+                    )
 
         # Check learned reject_location rules on live non-remote page
         if live_mode != WorkMode.REMOTE:
@@ -606,10 +616,12 @@ class JobMatcher:
             )
             return ev, JobStatus.REJECTED
 
-        # If work mode wasn't explicitly stated as Remote, check distant city in URL slug (e.g., `em-rio-janeiro`) or learned reject_location
+        # If work mode wasn't explicitly stated as Remote, check distant city in title/location/URL slug or learned reject_location
         if work_mode != WorkMode.REMOTE and only_local_onsite and not self._is_within_hybrid_50km(url_and_text_norm):
-            distant_url_match = DISTANT_BR_CITY_URL_PATTERN.search(f"{apply_url}\n{job.url}")
-            if distant_url_match:
+            distant_hit = DISTANT_BR_CITY_URL_PATTERN.search(
+                _strip_accents(f"{job.title}\n{job.location}\n{apply_url}\n{job.url}").lower()
+            )
+            if distant_hit:
                 ev = MatchEvaluation(
                     eligible=False,
                     match_score=15,
@@ -621,7 +633,7 @@ class JobMatcher:
                     recruiter_email=recruiter_email,
                     apply_url=apply_url,
                     requested_email_subject=requested_subject,
-                    reason=f"Vaga local em outra cidade ({distant_url_match.group(1)}) sem indicação de trabalho remoto.",
+                    reason=f"Vaga local em outra cidade ({distant_hit.group(1).title()}) sem indicação de trabalho remoto.",
                 )
                 return ev, JobStatus.REJECTED
             for bad_loc in self._get_learned_rules("reject_location"):

@@ -146,6 +146,15 @@ def test_infojobs_rj_presencial_rejected_by_url_and_live_page_revalidation(tmp_p
     _, st_usd = matcher.evaluate(usd_title_only)
     assert st_usd == JobStatus.REJECTED
 
+    # 8. BTG Pactual #132: live page lists "São Paulo" (with no "Remoto" mention) -> rejected before asking #Q!
+    btg_st, btg_reason = matcher.check_live_page_disqualification(
+        "Estágio Regular em SRE | Equipe GoldenBridge - BTG Pactual.\nTECH - INFRA\nSão Paulo\nCandidatar-se para vaga\nTemos um escritório open space.",
+        "https://carreiras.btgpactual.com/vagas/tech-infra/estagio-regular/6213032004",
+        "Estágio Regular em SRE",
+    )
+    assert btg_st == JobStatus.REJECTED
+    assert "Sao Paulo" in btg_reason or "São Paulo" in btg_reason
+
 
 def test_telegram_human_buttons_ok_enters_report_and_fail_triggers_self_improvement(tmp_path: Path):
     s = _make_settings(tmp_path)

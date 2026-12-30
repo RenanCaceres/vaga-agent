@@ -193,7 +193,12 @@ class TelegramService:
                     row = []
             if row:
                 rows.append(row)
-        rows.append([{"text": "💬 Responder", "callback_data": f"qa_reply:{question_id}"}])
+        rows.append(
+            [
+                {"text": "💬 Responder", "callback_data": f"qa_reply:{question_id}"},
+                {"text": "🗑️ Descartar vaga", "callback_data": f"qa_discard:{question_id}"},
+            ]
+        )
 
         return self.send_text_with_id("\n".join(lines), reply_markup={"inline_keyboard": rows})
 
@@ -338,6 +343,25 @@ class TelegramService:
 
         data = str(cb.get("data") or "").strip()
         orig_mid = int(msg.get("message_id") or 0)
+
+        if data.startswith("qa_discard:"):
+            try:
+                qid = int(data.split(":", 1)[1])
+            except ValueError:
+                return None
+            pq = db.get_pending_question(qid)
+            if pq:
+                with db._connect() as conn:
+                    conn.execute("UPDATE pending_questions SET status = 'DISCARDED' WHERE job_id = ? AND status = 'OPEN'", (pq["job_id"],))
+                db.update_job_status(int(pq["job_id"]), JobStatus.REJECTED, notes=f"Descartada via botão na pergunta #Q{qid}.")
+                self._answer_callback_query(cb_id, "🗑️ Vaga descartada!")
+                if orig_mid:
+                    self._clear_inline_keyboard(orig_mid)
+                self.send_text_with_id(
+                    f"🗑️ Beleza! Pergunta #Q{qid} encerrada e vaga #{pq['job_id']} ({pq['job_title']}) marcada como DESCARTADA.",
+                    reply_to_message_id=orig_mid or None,
+                )
+            return None
 
         if data.startswith("qa_reply:"):
             try:
