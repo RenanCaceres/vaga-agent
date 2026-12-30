@@ -248,6 +248,16 @@ class Database:
                     (status.value, notes, now, job_id),
                 )
 
+    def update_job_title(self, job_id: int, new_title: str) -> None:
+        clean = (new_title or "").strip()[:140]
+        if not clean:
+            return
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE jobs SET title = ?, updated_at = ? WHERE id = ?",
+                (clean, _utc_now(), job_id),
+            )
+
     def get_job(self, job_id: int) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()

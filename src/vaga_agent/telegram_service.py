@@ -164,7 +164,10 @@ class TelegramService:
         - A `💬 Responder` inline button that opens Telegram's native ForceReply input box
           linked directly to this `#Q<id>` question!
         """
-        clean_q = re.sub(r"\s*\bundefined\b\s*$", "", question_text or "", flags=re.IGNORECASE).strip()
+        clean_q = (question_text or "").replace("\xa0", " ")
+        clean_q = re.sub(r"\bcampo\s+obrigat[oó]rio\b", "", clean_q, flags=re.IGNORECASE)
+        clean_q = re.sub(r"\s*\bundefined\b\s*$", "", clean_q, flags=re.IGNORECASE)
+        clean_q = re.sub(r"\s+", " ", clean_q).strip()
         lines = [
             f"❓ Pergunta personalizada (#Q{question_id})",
             f"📌 Vaga: {job_title} — {company}",
@@ -185,7 +188,7 @@ class TelegramService:
 
         rows: list[list[dict[str, str]]] = []
         clean_opts = [o.strip() for o in (options or []) if o and o.strip()]
-        if 2 <= len(clean_opts) <= 6 and all(len(o) <= 32 for o in clean_opts):
+        if 2 <= len(clean_opts) <= 8 and all(len(o) <= 36 for o in clean_opts):
             row: list[dict[str, str]] = []
             for idx, opt in enumerate(clean_opts):
                 row.append({"text": opt, "callback_data": f"qa_opt:{question_id}:{idx}"})

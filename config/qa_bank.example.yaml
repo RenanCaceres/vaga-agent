@@ -108,3 +108,17 @@ faq:
       - "algum funcionário"
       - "algum colaborador"
     answer: "Não"
+
+  - key: "certificacoes"
+    patterns:
+      - "possui alguma certificação"
+      - "certificações"
+      - "cursos e certificações"
+    answer: "Liste aqui suas certificações ou cursos concluídos."
+
+  - key: "conhecimentos_linux"
+    patterns:
+      - "conhecimentos básicos de sistemas operacionais linux"
+      - "conhecimento em linux"
+      - "sistemas operacionais linux"
+    answer: "Sim"

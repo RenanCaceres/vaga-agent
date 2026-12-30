@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import logging
 import re
-from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from ..browser_lock import (
     BROWSER_PROFILE_LOCK,
@@ -17,7 +17,7 @@ from ..config import Settings
 from ..database import Database
 from ..email_service import EmailService
 from ..models import ContractType, JobStatus, WorkMode
-from ..qa_manager import QAManager
+from ..qa_manager import QAManager, clean_question_label, match_options_from_answer
 from ..telegram_service import TelegramService
 
 logger = logging.getLogger(__name__)
@@ -50,22 +50,43 @@ CAPTCHA_HTML_WIDGET_SIGNALS = (
 
 LOGIN_WALL_SIGNALS = (
     "faça login para continuar",
+    "faça seu login",
     "sign in to apply",
+    "create an account or sign in",
+    "entre ou crie uma conta",
+    "ready to take the next step?",
     "entre na sua conta",
     "entrar com sua conta",
     "digite sua senha",
+    "digite o código enviado",
+    "enter the verification code",
     "autenticação em dois fatores",
     "two-factor authentication",
     "acesse sua conta gupy",
     "entrar sem senha",
     "esqueceu a senha?",
+    "continuar com o google",
+    "continue with google",
 )
 
-LOGIN_WALL_URL_FRAGMENTS = (
-    "/candidates/signin",
+LOGIN_WALL_URL_HOSTS = (
     "login.gupy.io",
-    "/login?",
-    "/signin?",
+    "secure.indeed.com",
+    "accounts.google.com",
+)
+
+LOGIN_WALL_URL_PATH_RE = re.compile(
+    r"/(?:candidates/signin|login|signin|sign-in|auth|oauth|account/login)(?:/|$)",
+    re.IGNORECASE,
+)
+
+FORM_VALIDATION_ERROR_SIGNALS = (
+    "campo obrigatório",
+    "este campo é obrigatório",
+    "preencha este campo",
+    "required field",
+    "this field is required",
+    "please fill out",
 )
 
 # Active test screens (e.g., Gupy unlocked tests AFTER registration):
@@ -90,6 +111,18 @@ GUPY_SUCCESS_SIGNALS = (
     "obrigado por se candidatar",
 )
 
+GENERIC_SUBMISSION_SUCCESS_SIGNALS = GUPY_SUCCESS_SIGNALS + (
+    "candidatura recebida",
+    "recebemos sua candidatura",
+    "candidatura concluída",
+    "inscrição confirmada",
+    "enviado com sucesso",
+    "application submitted",
+    "application received",
+    "thank you for applying",
+    "thanks for applying",
+)
+
 
 def detect_human_gate(page_text: str, page_html: str, page_url: str = "") -> str | None:
     low_html = (page_html or "").lower()
@@ -103,9 +136,14 @@ def detect_human_gate(page_text: str, page_html: str, page_url: str = "") -> str
             return f"Detectado CAPTCHA / desafio anti-bot ({sig}). Pausado sem burlar."
     if re.search(r"<iframe[^>]+(?:challenges\.cloudflare\.com|hcaptcha\.com|recaptcha/api2)", low_html):
         return "Detectado CAPTCHA / desafio anti-bot (iframe ativo). Pausado sem burlar."
-    for frag in LOGIN_WALL_URL_FRAGMENTS:
-        if frag in low_url:
-            return f"Portal exige login/sessão Gupy ativa ({frag}). Rode `browser-login --url https://softexpert.gupy.io/candidates/signin` no noVNC."
+
+    parsed = urlparse(low_url) if low_url else None
+    host = (parsed.netloc or "") if parsed else ""
+    path = (parsed.path or "") if parsed else ""
+    if any(h in host for h in LOGIN_WALL_URL_HOSTS) or LOGIN_WALL_URL_PATH_RE.search(path):
+        if "gupy.io" in host or "/candidates/signin" in path:
+            return "Portal exige login/sessão Gupy ativa (/candidates/signin). Rode `browser-login --url https://softexpert.gupy.io/candidates/signin` no noVNC."
+        return f"Portal redirecionou para tela de login/autenticação ({host or path}). Abra no noVNC para logar ou conclua no navegador."
     if 'id="button-signin"' in low_html:
         return "Portal Gupy pediu login na conta de candidato. Autentique no noVNC."
     for sig in LOGIN_WALL_SIGNALS:
@@ -271,6 +309,7 @@ class BrowserApplier:
                         page.wait_for_timeout(2500)
 
                     self._dismiss_cookie_banner(page)
+                    self._enrich_job_title_if_generic(page, job_row)
 
                     # LIVE PAGE RE-VALIDATION: before clicking or bothering the user, check if the
                     # full loaded page reveals Presencial/Híbrido in another city (e.g. RJ/SP), closed job,
@@ -411,7 +450,10 @@ class BrowserApplier:
             self._dismiss_cookie_banner(page)
 
         # Step 2: Walk through registration steps (Interstitial "Responder agora" / Perguntas criadas pela empresa / Currículo / Finalizar), max 10 steps
+        last_state_sig: tuple[str, int] | None = None
+        stuck_repeats = 0
         for step_num in range(1, 11):
+            self._dismiss_cookie_banner(page)
             body_text = page.inner_text("body") if page.locator("body").count() else ""
             body_html = page.content()
 
@@ -442,13 +484,13 @@ class BrowserApplier:
             # Upload tailored resume PDF if resume upload input is visible
             self._upload_pdf_if_present(page, job_id, pdf_path_str)
 
-            # Fill inputs, textareas, selects, radios, comboboxes & terms with QAManager
+            # Fill inputs, textareas, selects, radios, checkbox question groups, comboboxes & terms with QAManager
             missing = self._fill_visible_fields(page, job_id, contract, work_mode, is_gupy=True)
             if missing:
                 return self._pause_for_unknown_question(job_row, apply_url, missing[0])
 
             # Check for finalization vs next-step button (including Gupy's "Responder agora" interstitial!)
-            # Prefer a visible button inside an active Gupy dialog if one is open, and never hang 30s on an occluded button.
+            # Prefer a visible button inside an active Gupy dialog if one is open, NEVER click give-up button!
             btn_selector = (
                 'button:has-text("Responder agora"), a:has-text("Responder agora"), '
                 'button:has-text("Finalizar candidatura"):not(#dialog-give-up-personalization-step), '
@@ -459,23 +501,32 @@ class BrowserApplier:
                 'button:has-text("Próxima"), button:has-text("Avançar"), button:has-text("Continuar"), '
                 'button:has-text("Candidatar-se"), button[type="submit"]:not(#button-signin):not(#dialog-give-up-personalization-step)'
             )
-            dialog_btn = page.locator('[role="dialog"] button:visible')
+            dialog_btn = page.locator(
+                '[role="dialog"] button:visible:not(#dialog-give-up-personalization-step), '
+                '[role="alertdialog"] button:visible:not(#dialog-give-up-personalization-step)'
+            )
             final_btn = page.locator(btn_selector)
             chosen_btn = None
             if dialog_btn.count() > 0:
-                for di in range(min(dialog_btn.count(), 6)):
+                dialog_priority = ("responder", "continuar", "salvar", "avançar", "confirmar", "enviar")
+                best_rank = 999
+                for di in range(min(dialog_btn.count(), 8)):
                     dbtn = dialog_btn.nth(di)
                     try:
                         if not dbtn.is_visible() or dbtn.is_disabled():
                             continue
                         dtxt = (dbtn.inner_text() or "").strip().lower()
-                        if any(k in dtxt for k in ("responder", "continuar", "avançar", "enviar", "confirmar", "salvar", "finalizar")):
-                            chosen_btn = dbtn
-                            break
+                        if any(bad in dtxt for bad in ("desistir", "cancelar", "sair", "fechar", "voltar")):
+                            continue
+                        for r_idx, kw in enumerate(dialog_priority):
+                            if kw in dtxt and r_idx < best_rank:
+                                best_rank = r_idx
+                                chosen_btn = dbtn
+                                break
                     except Exception:
                         continue
             if chosen_btn is None:
-                for bi in range(min(final_btn.count(), 8)):
+                for bi in range(min(final_btn.count(), 10)):
                     cand = final_btn.nth(bi)
                     try:
                         if cand.is_visible() and not cand.is_disabled():
@@ -498,13 +549,46 @@ class BrowserApplier:
                 )
                 return JobStatus.SIMULATED_DRY_RUN
 
+            cur_state_sig = (page.url or "", hash(body_text[:2500]))
             try:
+                chosen_btn.scroll_into_view_if_needed(timeout=4000)
+                page.wait_for_timeout(200)
                 chosen_btn.click(timeout=8000)
             except Exception as click_exc:
-                logger.info("Gupy button '%s' on job #%d not clickable: %s", btn_label, job_id, click_exc)
-                break
+                # Re-dismiss cookie banner/toast if it occluded the bottom button and retry once!
+                logger.info("Gupy button '%s' on job #%d intercepted (%s); dismissing overlays and retrying.", btn_label, job_id, click_exc)
+                self._dismiss_cookie_banner(page)
+                page.wait_for_timeout(400)
+                try:
+                    chosen_btn.scroll_into_view_if_needed(timeout=4000)
+                    chosen_btn.click(timeout=8000)
+                except Exception as click_exc2:
+                    logger.info("Gupy button '%s' on job #%d still not clickable: %s", btn_label, job_id, click_exc2)
+                    break
+
             self._wait_for_gupy_hydration(page, timeout_ms=15000)
             self._dismiss_cookie_banner(page)
+
+            # Smart `Campo obrigatório` recovery: if Gupy flagged a required question we somehow missed,
+            # extract that exact question & route it to Telegram #Q instead of failing with a vague alert!
+            after_text = page.inner_text("body") if page.locator("body").count() else ""
+            if any(err in after_text.lower() for err in FORM_VALIDATION_ERROR_SIGNALS):
+                missing_retry = self._fill_visible_fields(page, job_id, contract, work_mode, is_gupy=True)
+                if missing_retry:
+                    return self._pause_for_unknown_question(job_row, apply_url, missing_retry[0])
+                recovered = self._extract_required_error_question(page)
+                if recovered is not None:
+                    return self._pause_for_unknown_question(job_row, apply_url, recovered)
+
+            after_state_sig = (page.url or "", hash(after_text[:2500]))
+            if after_state_sig == cur_state_sig or after_state_sig == last_state_sig:
+                stuck_repeats += 1
+                if stuck_repeats >= 2:
+                    logger.info("Gupy job #%d did not advance after 2 attempts on %s; pausing.", job_id, page.url)
+                    break
+            else:
+                stuck_repeats = 0
+            last_state_sig = after_state_sig
 
         # Final post-loop confirmation check
         end_text = (page.inner_text("body") if page.locator("body").count() else "").lower()
@@ -661,15 +745,46 @@ class BrowserApplier:
                     submit_btn = cand_sub.first
 
             if submit_btn is not None:
-                submit_btn.click()
-                page.wait_for_timeout(3000)
-                self.db.update_job_status(
-                    job_id,
-                    JobStatus.APPLIED_BROWSER,
-                    notes=f"Formulário enviado via Chromium ({filled_count} campos, PDF={'sim' if did_upload else 'não'}) em {page.url or apply_url}",
-                    mark_applied=True,
+                submit_btn.scroll_into_view_if_needed(timeout=4000)
+                submit_btn.click(timeout=8000)
+                page.wait_for_timeout(3500)
+                after_url = page.url or apply_url
+                after_text = page.inner_text("body") if page.locator("body").count() else ""
+                after_html = page.content()
+
+                # NEVER blindly mark APLICADA_PORTAL if clicking submit led to a login wall, 2FA, or CAPTCHA!
+                gate_post = detect_human_gate(after_text, after_html, after_url)
+                if gate_post:
+                    return self._pause_for_human(page, job_row, after_url, gate_post, pdf_path_str)
+
+                low_after = after_text.lower()
+                if any(err in low_after for err in FORM_VALIDATION_ERROR_SIGNALS):
+                    return self._pause_for_human(
+                        page,
+                        job_row,
+                        after_url,
+                        "Formulário exibiu campo obrigatório pendente após clique em enviar; pausado para você concluir.",
+                        pdf_path_str,
+                    )
+
+                has_success_banner = any(sig in low_after for sig in GENERIC_SUBMISSION_SUCCESS_SIGNALS)
+                remaining_inputs = page.locator('input[type="file"], input[type="email"], textarea').count()
+                if has_success_banner or remaining_inputs == 0:
+                    self.db.update_job_status(
+                        job_id,
+                        JobStatus.APPLIED_BROWSER,
+                        notes=f"Formulário enviado e confirmado via Chromium ({filled_count} campos, PDF={'sim' if did_upload else 'não'}) em {after_url}",
+                        mark_applied=True,
+                    )
+                    return JobStatus.APPLIED_BROWSER
+
+                return self._pause_for_human(
+                    page,
+                    job_row,
+                    after_url,
+                    "Formulário preenchido, mas o portal não exibiu confirmação clara de candidatura enviada. Verifique no link.",
+                    pdf_path_str,
                 )
-                return JobStatus.APPLIED_BROWSER
 
         return self._pause_for_human(
             page,
@@ -733,12 +848,25 @@ class BrowserApplier:
         """
         missing_questions: list[tuple[str, str, list[str]]] = []
 
-        # 0. Check consent / LGPD / terms checkboxes when visible and unchecked
+        # 0. Check standalone consent / LGPD / terms checkboxes when visible and unchecked
+        # (NEVER auto-check checkboxes that belong to a multi-option question group — handled in Section 3.5!)
         checkboxes = page.locator('input[type="checkbox"]')
-        for idx in range(min(checkboxes.count(), 25)):
+        for idx in range(min(checkboxes.count(), 40)):
             cb = checkboxes.nth(idx)
             try:
                 if not cb.is_visible() or cb.is_disabled() or cb.is_checked():
+                    continue
+                is_part_of_group = cb.evaluate(
+                    """e => {
+                        const fs = e.closest('fieldset, [role="group"]');
+                        if (fs && fs.querySelectorAll('input[type="checkbox"]').length >= 2) return true;
+                        const nm = e.name || '';
+                        const m = nm.match(/^([a-zA-Z0-9_\\-]+?-\\d+)-\\d+$/);
+                        if (m && document.querySelectorAll('input[type="checkbox"][name^="' + m[1] + '-"]').length >= 2) return true;
+                        return false;
+                    }"""
+                )
+                if is_part_of_group:
                     continue
                 lbl = self._resolve_field_label(page, cb)
                 low_lbl = lbl.lower()
@@ -831,22 +959,9 @@ class BrowserApplier:
                 )
                 answer = self.qa.lookup_answer(label, contract_type=contract, work_mode=work_mode, options=opt_labels)
                 if answer and opt_pairs:
-                    best_val = None
-                    best_score = 0.0
-                    ans_low = answer.lower()
-                    for opt_val, opt_txt in opt_pairs:
-                        t_low = opt_txt.lower()
-                        if t_low == ans_low:
-                            score = 1.0
-                        elif t_low in ans_low or ans_low in t_low:
-                            score = 0.94
-                        else:
-                            score = SequenceMatcher(None, ans_low, t_low).ratio()
-                        if score > best_score:
-                            best_score = score
-                            best_val = opt_val
-                    if best_val and best_score >= 0.55:
-                        sel.select_option(best_val)
+                    matched_idx = match_options_from_answer(answer, opt_labels, allow_multiple=False)
+                    if matched_idx:
+                        sel.select_option(opt_pairs[matched_idx[0]][0])
                     elif is_required:
                         missing_questions.append((label, sel.get_attribute("name") or f"select_{idx}", opt_labels))
                 elif is_required:
@@ -855,62 +970,226 @@ class BrowserApplier:
                 logger.debug("Skipping select %d on job #%d: %s", idx, job_id, exc)
 
         # 3. Radio button groups (very common on Gupy personalized questions!)
+        # Group in Python by `name` instead of interpolating raw `name` into a CSS selector (safe against quotes!)
         radios = page.locator('input[type="radio"]')
-        seen_radio_groups: set[str] = set()
-        for idx in range(min(radios.count(), 60)):
+        radio_groups: dict[str, list[Any]] = {}
+        for idx in range(min(radios.count(), 80)):
             rad = radios.nth(idx)
             try:
                 if not rad.is_visible() or rad.is_disabled():
                     continue
-                rname = (rad.get_attribute("name") or "").strip()
-                if not rname or rname in seen_radio_groups:
-                    continue
-                seen_radio_groups.add(rname)
+                rname = (rad.get_attribute("name") or "").strip() or f"radio_anon_{idx}"
+                radio_groups.setdefault(rname, []).append(rad)
+            except Exception:
+                continue
 
-                group_radios = page.locator(f'input[type="radio"][name="{rname}"]')
+        for rname, group_nodes in radio_groups.items():
+            try:
                 already_checked = False
                 opt_nodes: list[tuple[Any, str]] = []
-                for gi in range(group_radios.count()):
-                    gr = group_radios.nth(gi)
+                for gr in group_nodes:
                     if gr.is_checked():
                         already_checked = True
                         break
-                    opt_txt = self._resolve_radio_option_label(page, gr)
+                    opt_txt = self._resolve_choice_option_label(gr)
                     if opt_txt:
                         opt_nodes.append((gr, opt_txt))
                 if already_checked or not opt_nodes:
                     continue
 
-                q_label = self._resolve_radio_group_question(rad) or rname
+                first_rad = group_nodes[0]
+                q_label = clean_question_label(self._resolve_radio_group_question(first_rad) or rname)
                 low_q = q_label.lower()
                 is_optional = "opcional" in low_q or "optional" in low_q
-                is_required = is_gupy and not is_optional or "*" in q_label or rad.get_attribute("required") is not None
+                is_required = (
+                    (is_gupy and not is_optional)
+                    or "*" in q_label
+                    or first_rad.get_attribute("required") is not None
+                    or first_rad.get_attribute("aria-required") == "true"
+                )
                 opt_labels = [t for _, t in opt_nodes]
 
                 answer = self.qa.lookup_answer(q_label, contract_type=contract, work_mode=work_mode, options=opt_labels)
                 if answer:
-                    best_node = None
-                    best_score = 0.0
-                    ans_low = answer.lower()
-                    for node, txt in opt_nodes:
-                        t_low = txt.lower()
-                        if t_low == ans_low:
-                            score = 1.0
-                        elif t_low in ans_low or ans_low in t_low:
-                            score = 0.94
-                        else:
-                            score = SequenceMatcher(None, ans_low, t_low).ratio()
-                        if score > best_score:
-                            best_score = score
-                            best_node = node
-                    if best_node is not None and best_score >= 0.55:
-                        best_node.check(force=True)
+                    matched_idx = match_options_from_answer(answer, opt_labels, allow_multiple=False)
+                    if matched_idx:
+                        opt_nodes[matched_idx[0]][0].check(force=True)
                     elif is_required:
                         missing_questions.append((q_label, f"radio:{rname}", opt_labels))
                 elif is_required:
                     missing_questions.append((q_label, f"radio:{rname}", opt_labels))
             except Exception as exc:
-                logger.debug("Skipping radio group %d on job #%d: %s", idx, job_id, exc)
+                logger.debug("Skipping radio group %s on job #%d: %s", rname, job_id, exc)
+
+        # 3.5 Checkbox question groups (UNIVERSAL: handles Gupy Variant A `checkbox-<qid>-<i>`,
+        # Gupy Variant B `<fieldset>` with `name="additional-question-input-undefined"`, AND any external portal!)
+        cb_all = page.locator('input[type="checkbox"]')
+        cb_groups: dict[str, dict[str, Any]] = {}
+        for idx in range(min(cb_all.count(), 80)):
+            cb = cb_all.nth(idx)
+            try:
+                if not cb.is_visible() or cb.is_disabled():
+                    continue
+                meta = cb.evaluate(
+                    """e => {
+                        const cleanText = (s) => (s || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim();
+                        // 1. Option text for this individual checkbox
+                        let opt = '';
+                        if (e.id) {
+                            try {
+                                const lf = document.querySelector('label[for="' + CSS.escape(e.id) + '"]');
+                                if (lf) opt = cleanText(lf.innerText);
+                            } catch (_) {}
+                        }
+                        if (!opt) {
+                            const cl = e.closest('label');
+                            if (cl) opt = cleanText(cl.innerText);
+                        }
+                        if (!opt && e.nextElementSibling) opt = cleanText(e.nextElementSibling.innerText);
+                        if (!opt) opt = cleanText(e.getAttribute('aria-label') || e.value || '');
+
+                        const extractHeaderFromContainer = (container, optSet) => {
+                            if (!container) return '';
+                            const leg = container.querySelector(':scope > legend, legend');
+                            if (leg && cleanText(leg.innerText)) return cleanText(leg.innerText);
+                            if (container.getAttribute && container.getAttribute('aria-label')) {
+                                return cleanText(container.getAttribute('aria-label'));
+                            }
+                            const cands = container.querySelectorAll('h2, h3, h4, h5, p, label, span, div');
+                            for (const el of cands) {
+                                if (el.querySelector('input[type="checkbox"]')) continue;
+                                if (el.closest('label') && el.closest('label').querySelector('input[type="checkbox"]')) continue;
+                                const t = cleanText(el.innerText);
+                                if (!t || t.length < 6 || t.length > 260) continue;
+                                if (/^campo obrigat/i.test(t)) continue;
+                                if (optSet.has(t.toLowerCase())) continue;
+                                return t;
+                            }
+                            // Fallback: first non-option text line of the container
+                            const lines = (container.innerText || '').split('\\n').map(cleanText).filter(Boolean);
+                            for (const ln of lines) {
+                                if (/^campo obrigat/i.test(ln)) continue;
+                                if (!optSet.has(ln.toLowerCase()) && ln.length >= 6) return ln;
+                            }
+                            return '';
+                        };
+
+                        // 2. Determine enclosing question group & stable group_key
+                        let groupKey = '';
+                        let container = e.closest('fieldset, [role="group"]');
+                        if (container) {
+                            if (!container.dataset.vagaCbgrp) {
+                                window.__vagaCbGrpSeq = (window.__vagaCbGrpSeq || 0) + 1;
+                                container.dataset.vagaCbgrp = 'fs_' + window.__vagaCbGrpSeq;
+                            }
+                            groupKey = container.dataset.vagaCbgrp;
+                        } else {
+                            const nm = e.name || '';
+                            const pm = nm.match(/^([a-zA-Z0-9_\\-]+?-\\d+)-\\d+$/);
+                            if (pm) {
+                                const prefix = pm[1];
+                                groupKey = 'pfx_' + prefix;
+                                // Walk up to the smallest container holding all checkboxes with this prefix + question heading
+                                let cur = e.parentElement;
+                                for (let d = 0; d < 6 && cur && cur !== document.body; d++) {
+                                    const allCbs = Array.from(cur.querySelectorAll('input[type="checkbox"]'));
+                                    const foreign = allCbs.some(x => (x.name || '') && !x.name.startsWith(prefix + '-'));
+                                    if (foreign) break;
+                                    const sameCount = allCbs.filter(x => (x.name || '').startsWith(prefix + '-')).length;
+                                    const hasOtherInputs = cur.querySelectorAll('textarea, input[type="radio"], input[type="text"]').length > 0;
+                                    if (hasOtherInputs) break;
+                                    container = cur;
+                                    // Stop as soon as we see a prompt heading inside this container
+                                    const optTexts = new Set(allCbs.map(x => cleanText(x.closest('label')?.innerText || '').toLowerCase()).filter(Boolean));
+                                    if (sameCount >= 2 && extractHeaderFromContainer(cur, optTexts)) {
+                                        break;
+                                    }
+                                    cur = cur.parentElement;
+                                }
+                            } else {
+                                // Generic div-based checkbox group (2..12 checkboxes inside a single question block)
+                                let cur = e.parentElement;
+                                for (let d = 0; d < 4 && cur && cur !== document.body; d++) {
+                                    const cbs = cur.querySelectorAll('input[type="checkbox"]');
+                                    const otherInputs = cur.querySelectorAll('textarea, input[type="radio"], input[type="text"], input[type="email"]');
+                                    if (cbs.length >= 2 && cbs.length <= 12 && otherInputs.length === 0) {
+                                        if (!cur.dataset.vagaCbgrp) {
+                                            window.__vagaCbGrpSeq = (window.__vagaCbGrpSeq || 0) + 1;
+                                            cur.dataset.vagaCbgrp = 'div_' + window.__vagaCbGrpSeq;
+                                        }
+                                        groupKey = cur.dataset.vagaCbgrp;
+                                        container = cur;
+                                        break;
+                                    }
+                                    cur = cur.parentElement;
+                                }
+                            }
+                        }
+
+                        if (!groupKey || !container) {
+                            return {groupKey: '', opt, q: '', required: false};
+                        }
+                        const grpCbs = Array.from(container.querySelectorAll('input[type="checkbox"]'));
+                        const optSet = new Set(grpCbs.map(x => cleanText(x.closest('label')?.innerText || x.value || '').toLowerCase()).filter(Boolean));
+                        let q = extractHeaderFromContainer(container, optSet);
+                        if (!q && container.previousElementSibling) {
+                            const pt = cleanText(container.previousElementSibling.innerText);
+                            if (pt && pt.length <= 240) q = pt;
+                        }
+                        const req = Boolean(
+                            e.required
+                            || e.getAttribute('aria-required') === 'true'
+                            || container.getAttribute('aria-required') === 'true'
+                            || (q && q.includes('*'))
+                        );
+                        return {groupKey, opt, q, required: req};
+                    }"""
+                )
+                gkey = str((meta or {}).get("groupKey") or "").strip()
+                opt_txt = str((meta or {}).get("opt") or "").strip()
+                if not gkey or not opt_txt:
+                    continue
+                entry = cb_groups.setdefault(
+                    gkey,
+                    {"q": "", "nodes": [], "required": False},
+                )
+                entry["nodes"].append((cb, opt_txt))
+                if not entry["q"] and meta.get("q"):
+                    entry["q"] = str(meta["q"]).strip()
+                if meta.get("required"):
+                    entry["required"] = True
+            except Exception as exc:
+                logger.debug("Skipping checkbox inspection %d on job #%d: %s", idx, job_id, exc)
+
+        for gkey, entry in cb_groups.items():
+            try:
+                opt_nodes: list[tuple[Any, str]] = entry["nodes"]
+                q_label = clean_question_label(entry["q"])
+                # Ignore single standalone non-question checkboxes (e.g., newsletter opt-ins)
+                if len(opt_nodes) < 2 and not (q_label and ("?" in q_label or "*" in q_label)):
+                    continue
+                if any(node.is_checked() for node, _ in opt_nodes):
+                    continue
+                if not q_label:
+                    continue
+                low_q = q_label.lower()
+                is_optional = "opcional" in low_q or "optional" in low_q
+                is_required = (is_gupy and not is_optional) or "*" in q_label or bool(entry["required"])
+                opt_labels = [t for _, t in opt_nodes]
+
+                answer = self.qa.lookup_answer(q_label, contract_type=contract, work_mode=work_mode, options=opt_labels)
+                if answer:
+                    matched_indices = match_options_from_answer(answer, opt_labels, allow_multiple=True)
+                    if matched_indices:
+                        for mi in matched_indices:
+                            opt_nodes[mi][0].check(force=True)
+                        page.wait_for_timeout(150)
+                    elif is_required:
+                        missing_questions.append((q_label, f"checkbox:{gkey}", opt_labels))
+                elif is_required:
+                    missing_questions.append((q_label, f"checkbox:{gkey}", opt_labels))
+            except Exception as exc:
+                logger.debug("Skipping checkbox group %s on job #%d: %s", gkey, job_id, exc)
 
         # 4. Custom React comboboxes / dropdowns (e.g., Gupy MUI/Chakra selects)
         combos = page.locator('[role="combobox"], button[aria-haspopup="listbox"]')
@@ -939,7 +1218,7 @@ class BrowserApplier:
                 cb.click(timeout=2500)
                 page.wait_for_timeout(400)
                 opts = page.locator('[role="option"], [role="listbox"] li')
-                opt_labels: list[str] = []
+                opt_labels = []
                 for oi in range(min(opts.count(), 25)):
                     ot = (opts.nth(oi).inner_text() or "").strip()
                     if ot and ot not in opt_labels:
@@ -948,21 +1227,15 @@ class BrowserApplier:
                 answer = self.qa.lookup_answer(label, contract_type=contract, work_mode=work_mode, options=opt_labels)
                 clicked = False
                 if answer and opts.count() > 0:
-                    best_oi = -1
-                    best_score = 0.0
-                    ans_low = answer.lower()
-                    for oi in range(min(opts.count(), 25)):
-                        ot = (opts.nth(oi).inner_text() or "").strip().lower()
-                        if not ot:
-                            continue
-                        score = 1.0 if ot == ans_low else (0.94 if (ot in ans_low or ans_low in ot) else SequenceMatcher(None, ans_low, ot).ratio())
-                        if score > best_score:
-                            best_score = score
-                            best_oi = oi
-                    if best_oi >= 0 and best_score >= 0.55:
-                        opts.nth(best_oi).click(timeout=2500)
-                        page.wait_for_timeout(300)
-                        clicked = True
+                    matched_idx = match_options_from_answer(answer, opt_labels, allow_multiple=False)
+                    if matched_idx:
+                        target_txt = opt_labels[matched_idx[0]]
+                        for oi in range(min(opts.count(), 25)):
+                            if (opts.nth(oi).inner_text() or "").strip() == target_txt:
+                                opts.nth(oi).click(timeout=2500)
+                                page.wait_for_timeout(300)
+                                clicked = True
+                                break
 
                 if not clicked:
                     page.keyboard.press("Escape")
@@ -1027,52 +1300,70 @@ class BrowserApplier:
         return JobStatus.WAITING_HUMAN
 
     def _resolve_field_label(self, page: Any, el: Any) -> str:
-        aria = (el.get_attribute("aria-label") or "").strip()
+        """
+        Safely resolves a single form control's label across standard HTML and React/Gupy SPAs:
+        - Escapes special chars (including embedded quotes in Gupy IDs!) via `CSS.escape`
+        - NEVER walks up into a multi-input `<form>` container (prevents stealing another field's label!)
+        - Strips Gupy helper text (`Máx. 1000 caracteres`, `Campo obrigatório`, `undefined`).
+        """
+        aria = clean_question_label(el.get_attribute("aria-label") or "")
         if aria:
             return aria
-        el_id = (el.get_attribute("id") or "").strip()
-        if el_id:
-            try:
-                lbl = page.locator(f'label[for="{el_id}"]')
-                if lbl.count() > 0:
-                    txt = (lbl.first.inner_text() or "").strip()
-                    if txt:
-                        return txt
-            except Exception:
-                pass
-        # React / Gupy ancestor label resolution (walks up 4 levels to find sibling <label>/<legend>)
         try:
             near_lbl = el.evaluate(
                 """e => {
+                    const clean = (s) => (s || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim();
+                    const isNoise = (s) => !s || /^m[aá]x\\.?\\s*\\d+\\s*caracter/i.test(s) || /^campo obrigat/i.test(s);
+
                     const labelledBy = e.getAttribute('aria-labelledby');
                     if (labelledBy) {
                         const ref = document.getElementById(labelledBy.split(' ')[0]);
-                        if (ref && ref.innerText.trim()) return ref.innerText.trim();
+                        if (ref && !isNoise(clean(ref.innerText))) return clean(ref.innerText);
                     }
+                    if (e.id) {
+                        try {
+                            const lf = document.querySelector('label[for="' + CSS.escape(e.id) + '"]');
+                            if (lf && !isNoise(clean(lf.innerText))) return clean(lf.innerText);
+                        } catch (_) {}
+                    }
+                    const wrapLbl = e.closest('label');
+                    if (wrapLbl) {
+                        const cloned = wrapLbl.cloneNode(true);
+                        cloned.querySelectorAll('input,select,textarea').forEach(n => n.remove());
+                        const t = clean(cloned.innerText);
+                        if (!isNoise(t)) return t;
+                    }
+                    // Walk up ONLY while the ancestor contains AT MOST ONE non-hidden text/select/textarea control!
                     let cur = e.parentElement;
-                    for (let depth = 0; depth < 4 && cur; depth++) {
-                        const lbl = cur.querySelector(':scope > label, :scope > legend, label, legend');
-                        if (lbl && !lbl.contains(e) && lbl.innerText.trim()) {
-                            return lbl.innerText.trim();
+                    for (let depth = 0; depth < 5 && cur && cur !== document.body; depth++) {
+                        const ctrlCount = cur.querySelectorAll(
+                            'input:not([type="hidden"]):not([type="radio"]):not([type="checkbox"]), textarea, select'
+                        ).length;
+                        if (ctrlCount > 1) break;
+                        const cands = cur.querySelectorAll('label, legend, h3, h4, p, [class*="label"], [class*="title"], [class*="question"]');
+                        for (const c of cands) {
+                            if (c.contains(e)) continue;
+                            const t = clean(c.innerText);
+                            if (!isNoise(t) && t.length <= 240) return t;
                         }
-                        if (lbl && lbl.contains(e)) {
-                            const cloned = lbl.cloneNode(true);
-                            cloned.querySelectorAll('input,select,textarea').forEach(n => n.remove());
-                            const t = cloned.innerText.trim();
-                            if (t) return t;
-                        }
+                        // Check clean non-helper lines of this single-field block (catches Gupy Variant A textareas!)
+                        const lines = (cur.innerText || '').split('\\n').map(clean).filter(ln => !isNoise(ln) && ln.length >= 3 && ln.length <= 240);
+                        if (lines.length >= 1) return lines[0];
                         cur = cur.parentElement;
                     }
                     return '';
                 }"""
             )
-            if near_lbl and len(near_lbl.strip()) <= 220:
-                return str(near_lbl).strip()
+            cleaned_near = clean_question_label(str(near_lbl or ""))
+            if cleaned_near and len(cleaned_near) <= 240:
+                return cleaned_near
         except Exception:
             pass
 
-        placeholder = (el.get_attribute("placeholder") or "").strip()
-        name = (el.get_attribute("name") or "").strip()
+        placeholder = clean_question_label(el.get_attribute("placeholder") or "")
+        name = clean_question_label(el.get_attribute("name") or "")
+        if name and not re.match(r"^(field_|input_|additional-question-input-)", name, re.IGNORECASE):
+            return name
         if placeholder or name:
             return placeholder or name
         el_type = (el.get_attribute("type") or "").strip().lower()
@@ -1082,63 +1373,151 @@ class BrowserApplier:
             return "email"
         return ""
 
-    def _resolve_radio_option_label(self, page: Any, rad: Any) -> str:
-        el_id = (rad.get_attribute("id") or "").strip()
-        if el_id:
-            try:
-                lbl = page.locator(f'label[for="{el_id}"]')
-                if lbl.count() > 0:
-                    txt = (lbl.first.inner_text() or "").strip()
-                    if txt:
-                        return txt
-            except Exception:
-                pass
+    def _resolve_choice_option_label(self, inp: Any) -> str:
+        """Resolves a radio/checkbox option label safely (handles quotes in `id` via `CSS.escape`)."""
         try:
-            txt = rad.evaluate(
+            txt = inp.evaluate(
                 """e => {
+                    const clean = (s) => (s || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim();
+                    if (e.id) {
+                        try {
+                            const lf = document.querySelector('label[for="' + CSS.escape(e.id) + '"]');
+                            if (lf && clean(lf.innerText)) return clean(lf.innerText);
+                        } catch (_) {}
+                    }
                     const p = e.closest('label');
-                    if (p && p.innerText.trim()) return p.innerText.trim();
+                    if (p && clean(p.innerText)) return clean(p.innerText);
                     const sib = e.nextElementSibling;
-                    if (sib && sib.innerText && sib.innerText.trim()) return sib.innerText.trim();
-                    return e.value || '';
+                    if (sib && sib.innerText && clean(sib.innerText)) return clean(sib.innerText);
+                    return clean(e.getAttribute('aria-label') || e.value || '');
                 }"""
             )
             return str(txt or "").strip()
         except Exception:
-            return (rad.get_attribute("value") or "").strip()
+            return (inp.get_attribute("value") or "").strip()
 
     def _resolve_radio_group_question(self, rad: Any) -> str:
         try:
             q = rad.evaluate(
                 """e => {
+                    const clean = (s) => (s || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim();
                     const fs = e.closest('fieldset, [role="radiogroup"]');
                     if (fs) {
                         const leg = fs.querySelector('legend, h3, h4, p, [class*="title"], [class*="label"]');
-                        if (leg && leg.innerText.trim()) return leg.innerText.trim();
-                        if (fs.getAttribute('aria-label')) return fs.getAttribute('aria-label').trim();
+                        if (leg && !leg.querySelector('input') && clean(leg.innerText)) return clean(leg.innerText);
+                        if (fs.getAttribute('aria-label')) return clean(fs.getAttribute('aria-label'));
                         const prev = fs.previousElementSibling;
-                        if (prev && prev.innerText && prev.innerText.trim()) return prev.innerText.trim();
+                        if (prev && prev.innerText && clean(prev.innerText)) return clean(prev.innerText);
                     }
                     let cur = e.parentElement;
-                    for (let d = 0; d < 5 && cur; d++) {
+                    for (let d = 0; d < 5 && cur && cur !== document.body; d++) {
                         const hdr = cur.querySelector(':scope > legend, :scope > label, :scope > p, :scope > h3, :scope > h4');
-                        if (hdr && hdr.innerText.trim() && hdr.innerText.trim().length > 4) {
-                            return hdr.innerText.trim();
+                        if (hdr && !hdr.querySelector('input') && clean(hdr.innerText).length > 4) {
+                            return clean(hdr.innerText);
                         }
                         cur = cur.parentElement;
                     }
                     return '';
                 }"""
             )
-            return re.sub(r"\s*\bundefined\b\s*$", "", str(q or ""), flags=re.IGNORECASE).strip()[:220]
+            return clean_question_label(str(q or ""))[:220]
         except Exception:
             return ""
 
+    def _extract_required_error_question(self, page: Any) -> tuple[str, str, list[str]] | None:
+        """
+        Safety net: if Gupy displays `Campo obrigatório` after clicking next, walks up from the
+        visible error badge to extract the exact unanswered question + options so the user gets
+        an interactive Telegram `#Q` prompt instead of a generic human-action pause!
+        """
+        try:
+            info = page.evaluate(
+                """() => {
+                    const clean = (s) => (s || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim();
+                    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+                    let errEl = null;
+                    while (walker.nextNode()) {
+                        const t = clean(walker.currentNode.nodeValue);
+                        if (/^campo obrigat[oó]rio/i.test(t) || /este campo [eé] obrigat[oó]rio/i.test(t)) {
+                            const p = walker.currentNode.parentElement;
+                            if (p && p.getBoundingClientRect().height > 0) {
+                                errEl = p;
+                                break;
+                            }
+                        }
+                    }
+                    if (!errEl) return null;
+                    let container = errEl.closest('fieldset, [role="group"], [role="radiogroup"]');
+                    if (!container) {
+                        let cur = errEl.parentElement;
+                        for (let d = 0; d < 5 && cur && cur !== document.body; d++) {
+                            if (cur.querySelector('input, textarea, select')) {
+                                container = cur;
+                                break;
+                            }
+                            cur = cur.parentElement;
+                        }
+                    }
+                    if (!container) return null;
+                    const opts = [];
+                    container.querySelectorAll('input[type="radio"], input[type="checkbox"]').forEach(inp => {
+                        const lbl = inp.closest('label');
+                        const t = clean(lbl ? lbl.innerText : (inp.value || ''));
+                        if (t && !opts.includes(t)) opts.push(t);
+                    });
+                    const optSet = new Set(opts.map(o => o.toLowerCase()));
+                    let q = '';
+                    const leg = container.querySelector('legend, h3, h4, p');
+                    if (leg && !leg.querySelector('input') && !/^campo obrigat/i.test(clean(leg.innerText))) {
+                        q = clean(leg.innerText);
+                    }
+                    if (!q) {
+                        const lines = (container.innerText || '').split('\\n').map(clean).filter(Boolean);
+                        for (const ln of lines) {
+                            if (/^campo obrigat/i.test(ln) || /^m[aá]x\\.?\\s*\\d+/i.test(ln)) continue;
+                            if (!optSet.has(ln.toLowerCase()) && ln.length >= 6) {
+                                q = ln;
+                                break;
+                            }
+                        }
+                    }
+                    return q ? {q, opts} : null;
+                }"""
+            )
+            if info and info.get("q"):
+                return (clean_question_label(str(info["q"])), "required_error_recovery", list(info.get("opts") or []))
+        except Exception:
+            pass
+        return None
+
+    def _enrich_job_title_if_generic(self, page: Any, job_row: dict[str, Any]) -> None:
+        """Replaces generic digest titles (e.g. '🏢 Empresa: Vetta' or 'Job Page | ...') with the live <h1> role title."""
+        cur_title = str(job_row.get("title") or "").strip()
+        is_generic = (
+            cur_title.startswith(("🏢", "Job Page |", "NOVAS VAGAS", "LOCAL:", "VAGA ABERTA", "VAGAS ABERTAS"))
+            or cur_title.lower().startswith("empresa:")
+        )
+        if not is_generic:
+            return
+        try:
+            h1 = page.locator("h1")
+            if h1.count() > 0 and h1.first.is_visible():
+                live_h1 = re.sub(r"^Job\s+Page\s*\|\s*", "", (h1.first.inner_text() or "").strip(), flags=re.IGNORECASE)
+                live_h1 = re.sub(r"\s+", " ", live_h1).strip()
+                bad_h1 = ("vaga não encontrada", "acesse sua conta", "perguntas criadas", "404", "opa")
+                if 5 <= len(live_h1) <= 130 and not any(b in live_h1.lower() for b in bad_h1):
+                    job_row["title"] = live_h1
+                    self.db.update_job_title(int(job_row["id"]), live_h1)
+        except Exception:
+            pass
+
     def _dismiss_cookie_banner(self, page: Any) -> None:
-        """Dismisses cookie consent banners (e.g., OneTrust on Gupy) that can obscure form submit buttons."""
+        """Dismisses cookie consent banners (OneTrust) and floating promo toasts that can obscure submit buttons."""
         for sel in (
             'button#onetrust-accept-btn-handler',
+            'button#onetrust-reject-all-handler',
             'button:has-text("Aceitar Cookies")',
+            'button:has-text("Rejeitar Todos")',
             'button:has-text("Aceitar todos os cookies")',
             'button:has-text("Aceitar todos")',
         ):
@@ -1146,10 +1525,23 @@ class BrowserApplier:
                 loc = page.locator(sel)
                 if loc.count() > 0 and loc.first.is_visible():
                     loc.first.click(timeout=2000)
-                    page.wait_for_timeout(400)
-                    return
+                    page.wait_for_timeout(350)
+                    break
             except Exception:
                 continue
+        # Also close Gupy's floating bottom-left "Suas experiências merecem ser vistas" toast if visible
+        try:
+            toast_close = page.locator('div:has-text("Suas experiências merecem ser vistas") button, [aria-label="Fechar"], [aria-label="Close"]')
+            for i in range(min(toast_close.count(), 3)):
+                tb = toast_close.nth(i)
+                if tb.is_visible():
+                    box = tb.bounding_box()
+                    if box and box["y"] > 500 and box["width"] <= 48:
+                        tb.click(timeout=1500)
+                        page.wait_for_timeout(200)
+                        break
+        except Exception:
+            pass
 
     def _notify_human_pause(self, job_row: dict[str, Any], apply_url: str, reason: str, pdf_path: str) -> None:
         job_id = int(job_row["id"])

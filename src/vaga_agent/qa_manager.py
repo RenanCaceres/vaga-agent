@@ -13,11 +13,100 @@ from .models import ContractType, JobStatus, WorkMode
 QUESTION_TAG_RE = re.compile(r"#Q(\d+)", re.IGNORECASE)
 
 
+def clean_question_label(text: str) -> str:
+    """Strips Gupy/SPA DOM noise (`undefined`, `Campo obrigatório`, `Máx. N caracteres`, NBSP)."""
+    cleaned = (text or "").replace("\xa0", " ")
+    cleaned = re.sub(r"\bcampo\s+obrigat[oó]rio\b", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bm[aá]x\.?\s*\d+\s*caracteres?\b", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*\bundefined\b\s*$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
 def normalize_question(text: str) -> str:
-    clean = "".join(c for c in unicodedata.normalize("NFKD", text or "") if not unicodedata.combining(c))
+    stripped = clean_question_label(text)
+    # Strip leading question numbering (e.g., "4. Qual é o seu nível..." -> "Qual é o seu nível...")
+    # so the exact same question from two companies (numbered 2. vs 4.) shares ONE learned answer!
+    stripped = re.sub(r"^\s*\d+\s*[\.\)\-–—]\s*", "", stripped)
+    clean = "".join(c for c in unicodedata.normalize("NFKD", stripped) if not unicodedata.combining(c))
     clean = re.sub(r"[^a-z0-9\s]", " ", clean.lower())
     clean = re.sub(r"\s+", " ", clean).strip()
     return clean
+
+
+def _norm_option(text: str) -> str:
+    clean = "".join(c for c in unicodedata.normalize("NFKD", text or "") if not unicodedata.combining(c))
+    clean = re.sub(r"[^a-z0-9\s]", " ", clean.lower())
+    return re.sub(r"\s+", " ", clean).strip()
+
+
+def _score_option(ans_norm: str, opt_norm: str) -> float:
+    if not ans_norm or not opt_norm:
+        return 0.0
+    if opt_norm == ans_norm:
+        return 1.0
+    # Whole-word match right at the beginning of the answer (e.g., "Sim, possuo CNH" -> "Sim")
+    if re.match(rf"^{re.escape(opt_norm)}(?:\b|$)", ans_norm):
+        return 0.97 + min(0.02, len(opt_norm) / 200.0)
+    # Whole-word match anywhere in the answer (e.g., "Inglês Intermediário (...)" -> "Intermediário")
+    if re.search(rf"(?<![a-z0-9]){re.escape(opt_norm)}(?![a-z0-9])", ans_norm):
+        return 0.91 + min(0.05, len(opt_norm) / 100.0)
+    # Whole-word match of a short answer inside a longer option label (e.g., "Intermediário" -> "Nível Intermediário")
+    if len(ans_norm) >= 2 and re.search(rf"(?<![a-z0-9]){re.escape(ans_norm)}(?![a-z0-9])", opt_norm):
+        return 0.89 + min(0.04, len(ans_norm) / 100.0)
+    if (len(opt_norm) >= 4 and opt_norm in ans_norm) or (len(ans_norm) >= 4 and ans_norm in opt_norm):
+        return 0.82
+    return SequenceMatcher(None, ans_norm, opt_norm).ratio()
+
+
+def match_options_from_answer(
+    answer: str,
+    options: list[str],
+    allow_multiple: bool = False,
+    min_score: float = 0.60,
+) -> list[int]:
+    """
+    Matches a candidate's text answer against a list of option labels, returning matched 0-based indices.
+    Supports both single-choice controls (select/radio/combobox) and multi-choice checkbox groups
+    (e.g., "Backend, Dados" checks both Backend and Dados without accidentally double-checking Sim/Não).
+    """
+    if not answer or not options:
+        return []
+    norm_opts = [_norm_option(o) for o in options]
+    ans_norm = _norm_option(answer)
+    if not ans_norm:
+        return []
+
+    if allow_multiple and re.search(r"[,;\n/]", answer):
+        parts = [p.strip() for p in re.split(r"[,;\n/]+", answer) if p.strip()]
+        if len(parts) >= 2 and all(len(p) <= 45 for p in parts):
+            picked: list[int] = []
+            for part in parts:
+                p_norm = _norm_option(part)
+                best_i = -1
+                best_s = 0.0
+                for i, on in enumerate(norm_opts):
+                    s = _score_option(p_norm, on)
+                    if s > best_s:
+                        best_s = s
+                        best_i = i
+                if best_i >= 0 and best_s >= 0.85 and best_i not in picked:
+                    picked.append(best_i)
+            picked_norms = {norm_opts[i] for i in picked}
+            # Never check contradictory Sim + Não together
+            if len(picked) >= 2 and not ({"sim", "nao"} <= picked_norms):
+                return picked
+
+    best_idx = -1
+    best_score = 0.0
+    for i, on in enumerate(norm_opts):
+        score = _score_option(ans_norm, on)
+        if score > best_score:
+            best_score = score
+            best_idx = i
+    if best_idx >= 0 and best_score >= min_score:
+        return [best_idx]
+    return []
 
 
 def extract_clean_email_reply(raw_body: str) -> str:
@@ -71,11 +160,19 @@ class QAManager:
             return None
 
         # 1. Exact or high-similarity match against previously learned answers in SQLite
+        # (also normalizes legacy stored keys that had leading question numbers or trailing 'undefined')
         direct = self.db.get_learned_answer(norm)
         if direct:
             return direct
         for row in self.db.list_learned_answers():
-            ratio = SequenceMatcher(None, norm, row["normalized_key"]).ratio()
+            stored_key = str(row["normalized_key"] or "")
+            canonical_key = normalize_question(str(row.get("question_example") or stored_key))
+            if norm == canonical_key or norm == stored_key:
+                return str(row["answer"])
+            ratio = max(
+                SequenceMatcher(None, norm, canonical_key).ratio() if canonical_key else 0.0,
+                SequenceMatcher(None, norm, stored_key).ratio() if stored_key else 0.0,
+            )
             if ratio >= 0.84:
                 return str(row["answer"])
 
@@ -165,16 +262,58 @@ class QAManager:
 
     def _llm_map_known_only(self, question_text: str, options: list[str] | None = None) -> str | None:
         known_lines = [f"- {item['key']}: {item['answer']}" for item in self.qa_bank.get("faq", [])]
-        skills = self.master_profile.get("skills", {})
-        if isinstance(skills, dict):
-            all_sk = []
+
+        # Extract ALL real technical skills from master_profile.yaml (supports both list-of-categories and dict schemas!)
+        skills = self.master_profile.get("skills", [])
+        all_sk: list[str] = []
+        if isinstance(skills, list):
+            for group in skills:
+                if isinstance(group, dict):
+                    for sk_item in group.get("items", []):
+                        if isinstance(sk_item, dict) and sk_item.get("name"):
+                            all_sk.append(str(sk_item["name"]).strip())
+                        elif isinstance(sk_item, str):
+                            all_sk.append(sk_item.strip())
+                elif isinstance(group, str):
+                    all_sk.append(group.strip())
+        elif isinstance(skills, dict):
             for vals in skills.values():
                 if isinstance(vals, list):
-                    all_sk.extend(str(v) for v in vals)
-            if all_sk:
-                known_lines.append(f"- habilidades_tecnicas: {', '.join(all_sk[:30])}")
+                    all_sk.extend(str(v).strip() for v in vals if str(v).strip())
+        if all_sk:
+            known_lines.append(f"- habilidades_tecnicas_reais: {', '.join(all_sk[:45])}")
+
+        certs = self.master_profile.get("certifications", [])
+        cert_names = [str(c.get("name") if isinstance(c, dict) else c).strip() for c in certs if c]
+        if cert_names:
+            known_lines.append(f"- certificacoes_e_cursos: {'; '.join(cert_names[:15])}")
+
+        langs = self.master_profile.get("languages", [])
+        if isinstance(langs, list) and langs:
+            known_lines.append(f"- idiomas: {'; '.join(str(x).strip() for x in langs)}")
+
+        exps = self.master_profile.get("experiences", [])
+        if isinstance(exps, list) and exps:
+            exp_bits = [
+                f"{e.get('role', '')} na {e.get('organization', '')} ({e.get('period', '')})"
+                for e in exps[:5]
+                if isinstance(e, dict)
+            ]
+            if exp_bits:
+                known_lines.append(f"- experiencias: {'; '.join(exp_bits)}")
+
+        projs = self.master_profile.get("projects", [])
+        if isinstance(projs, list) and projs:
+            proj_bits = [
+                f"{p.get('name', '')} [{p.get('stack', '')}]"
+                for p in projs[:6]
+                if isinstance(p, dict)
+            ]
+            if proj_bits:
+                known_lines.append(f"- projetos_praticos: {'; '.join(proj_bits)}")
+
         for row in self.db.list_learned_answers()[:40]:
-            known_lines.append(f"- aprendido ({row['question_example'][:60]}): {row['answer']}")
+            known_lines.append(f"- aprendido ({row['question_example'][:70]}): {row['answer']}")
 
         known = "\n".join(known_lines)
         opts_block = ""
@@ -184,15 +323,21 @@ class QAManager:
         sys_prompt = (
             "Você analisa uma pergunta personalizada de formulário de vaga (ex.: Gupy) e verifica se ela pode ser "
             "respondida COM 100% DE CERTEZA usando APENAS os fatos conhecidos do candidato abaixo. "
-            "NUNCA invente documentos (CPF, RG), números, experiências que não existem ou opiniões pessoais específicas da empresa. "
-            "Se a pergunta exigir qualquer informação nova, pessoal ou específica que não esteja garantida nos fatos, "
-            "retorne found=false para que o agente pergunte ao candidato no Telegram e salve a resposta."
+            "NUNCA invente documentos (CPF, RG), último salário, coeficiente/CR, experiências que não existem "
+            "ou opiniões específicas sobre a empresa. "
+            "Para perguntas Sim/Não sobre habilidades/ferramentas (ex.: Linux, Docker, Python, LLMs, SQL): "
+            "se a habilidade ESTÁ claramente listada nas habilidades/projetos reais acima, responda Sim; "
+            "se a pergunta pedir nível AVANÇADO ou uma ferramenta enterprise específica que NÃO está no perfil "
+            "(ex.: Databricks, Spark, SAP, Kubernetes em produção), retorne found=false para que o candidato "
+            "confirme no Telegram com 1 clique e a resposta fique memorizada para sempre. "
+            "Se a pergunta exigir qualquer informação nova ou pessoal não garantida nos fatos, retorne found=false."
         )
         user_prompt = (
             f"Fatos conhecidos do candidato:\n{known}\n\n"
-            f"Pergunta do formulário: {question_text}\n"
+            f"Pergunta do formulário: {clean_question_label(question_text)}\n"
             f"{opts_block}\n"
-            "Se houver opções listadas e found=true, retorne EXATAMENTE o texto da opção correspondente.\n"
+            "Se houver opções listadas e found=true, retorne EXATAMENTE o texto da opção correspondente "
+            "(ou opções separadas por vírgula se a pergunta for de múltipla escolha).\n"
             'Retorne JSON: {"found": true/false, "answer": "string curta se found=true"}'
         )
         data = self.llm.complete_json(sys_prompt, user_prompt, temperature=0.0)
