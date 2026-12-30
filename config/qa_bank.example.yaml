@@ -99,9 +99,11 @@ faq:
     patterns:
       - "parentesco"
       - "possui parentesco"
-      - "tem parente"
+      - "parente"
+      - "algum parente"
       - "parentes trabalhando"
       - "familiar trabalhando"
+      - "algum familiar"
       - "grau de parentesco"
       - "algum funcionário"
       - "algum colaborador"
