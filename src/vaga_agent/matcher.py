@@ -43,11 +43,38 @@ ONSITE_PATTERN = re.compile(r"\b(presencial|on[\s\-]?site)\b", re.IGNORECASE)
 
 # International / non-Brazil signals -> strictly rejected when only_brazil_jobs=true
 FOREIGN_LOCATION_PATTERN = re.compile(
-    r"\b(united\s+states|u\.s\.a?\.?|us[\s\-]only|united\s+kingdom|uk[\s\-]only|england|london|"
+    r"(\b(?:united\s+states|u\.s\.a?\.?|us[\s\-]only|united\s+kingdom|uk[\s\-]only|england|london|"
     r"canada|germany|berlin|munich|france|paris|spain|madrid|portugal|lisbon|lisboa|ireland|dublin|"
-    r"netherlands|amsterdam|india|bengaluru|bangalore|hyderabad|mumbai|delhi|pune|pakistan|nigeria|"
-    r"lagos|kenya|philippines|manila|australia|sydney|melbourne|singapore|dubai|emea|apac|eu[\s\-]only|"
-    r"us\s+citizens?\s+only|authorized\s+to\s+work\s+in\s+the\s+(?:us|u\.s\.|uk|canada))\b",
+    r"netherlands|amsterdam|india|bengaluru|bangalore|hyderabad|mumbai|delhi|pune|noida|gurgaon|"
+    r"gurugram|chennai|kolkata|ahmedabad|jaipur|pakistan|nigeria|lagos|kenya|philippines|manila|"
+    r"australia|sydney|melbourne|singapore|dubai|emea|apac|eu[\s\-]only|immediatejoiner|"
+    r"immediate\s+joiner|lpa|ctc|\(usd\)|in\s+usd|us\s+citizens?\s+only|"
+    r"authorized\s+to\s+work\s+in\s+the\s+(?:us|u\.s\.|uk|canada))\b|@[a-z0-9.\-]+\.in\b)",
+    re.IGNORECASE,
+)
+
+# Exclusive affirmative PCD openings (NOT inclusive statements like "PcDs são sempre bem-vindas")
+EXCLUSIVE_PCD_PATTERN = re.compile(
+    r"(\b(?:vaga\s+afirmativa\s+(?:para\s+)?pcd|afirmativa\s+(?:para\s+)?pcd|"
+    r"exclusiv[ao]\s+(?:para\s+)?(?:pcd|pessoas?\s+com\s+defici[eê]ncia)|"
+    r"somente\s+(?:para\s+)?pcd)\b|\[[^\]]*\bpcd\b[^\]]*\])",
+    re.IGNORECASE,
+)
+
+# Clearly non-tech job titles that occasionally mention "Excel" or "dados" in boilerplate
+NON_TECH_TITLE_PATTERN = re.compile(
+    r"\b(vendas|comercial|vendedor|seo|m[ií]dias?|social\s+media|economia\s+da\s+sa[uú]de|"
+    r"contabilidade|cont[aá]bil|financeir[oa]|tesouraria|recursos\s+humanos|departamento\s+pessoal|"
+    r"jur[ií]dic[oa]|direito|advogad[oa]|enfermagem|farm[aá]cia|nutri[cç][aã]o|psicologia|"
+    r"fisioterapia|odontologia|log[ií]stica|telemarketing|recepcionista|auxiliar\s+administrativo|"
+    r"secret[aá]ri[oa]|design\s+gr[aá]fico|publicidade|jornalismo|arquitetura\s+e\s+urbanismo)\b",
+    re.IGNORECASE,
+)
+
+TECH_TITLE_OVERRIDE_PATTERN = re.compile(
+    r"\b(desenvolvedor|developer|programador|software|back[\s\-]?end|full[\s\-]?stack|front[\s\-]?end|"
+    r"dados|data|bi|business\s+intelligence|analytics|banco\s+de\s+dados|sql|python|node\.?js|java|c#|\.net|"
+    r"ia|intelig[eê]ncia\s+artificial|machine\s+learning|ti|t\.i\.|tecnologia|sistemas|devops|cloud|qa|suporte\s+t[eé]cnico)\b",
     re.IGNORECASE,
 )
 
@@ -284,7 +311,7 @@ class JobMatcher:
 
         # 2.5 Strict Brazil-only guardrail (reject international / foreign postings!)
         if self.qa_bank.get("candidate_rules", {}).get("only_brazil_jobs", True):
-            if not self._is_brazil_job(job, norm_text):
+            if not self._is_brazil_job(job, recruiter_email):
                 ev = MatchEvaluation(
                     eligible=False,
                     match_score=10,
@@ -299,6 +326,40 @@ class JobMatcher:
                     reason="Vaga internacional / fora do Brasil (filtro configurado apenas para vagas no Brasil).",
                 )
                 return ev, JobStatus.REJECTED
+
+        # 2.6 Reject exclusive affirmative PCD openings when candidate is not PCD
+        if not self.qa_bank.get("candidate_rules", {}).get("is_pcd", False) and EXCLUSIVE_PCD_PATTERN.search(f"{job.title}\n{job.description[:400]}"):
+            ev = MatchEvaluation(
+                eligible=False,
+                match_score=10,
+                priority=5,
+                track=self._pick_track(norm_text, job.track_hint)[0],
+                contract_type=ContractType.UNKNOWN,
+                work_mode=self._detect_work_mode(full_text),
+                apply_channel=channel,
+                recruiter_email=recruiter_email,
+                apply_url=apply_url,
+                requested_email_subject=requested_subject,
+                reason="Vaga afirmativa exclusiva para PCD (perfil configurado como não-PCD).",
+            )
+            return ev, JobStatus.REJECTED
+
+        # 2.7 Reject clearly non-tech job titles (e.g., Vendas, SEO, Economia da Saúde) unless tech-oriented
+        if NON_TECH_TITLE_PATTERN.search(job.title) and not TECH_TITLE_OVERRIDE_PATTERN.search(job.title):
+            ev = MatchEvaluation(
+                eligible=False,
+                match_score=15,
+                priority=5,
+                track=self._pick_track(norm_text, job.track_hint)[0],
+                contract_type=ContractType.UNKNOWN,
+                work_mode=self._detect_work_mode(full_text),
+                apply_channel=channel,
+                recruiter_email=recruiter_email,
+                apply_url=apply_url,
+                requested_email_subject=requested_subject,
+                reason="Área fora do perfil de TI/Dados/IA (título administrativo/comercial/marketing).",
+            )
+            return ev, JobStatus.REJECTED
 
         # 3. Contract type, work mode & strict 50 km Hybrid guardrail!
         has_pj = bool(PJ_PATTERN.search(full_text))
@@ -417,15 +478,32 @@ class JobMatcher:
 
         return ev, JobStatus.READY_TO_APPLY
 
-    def _is_brazil_job(self, job: JobPosting, norm_text: str) -> bool:
-        """Accepts only Brazilian job postings; rejects international/foreign English postings."""
-        # Explicit Brazil-native sources are always Brazilian unless they advertise a foreign country
-        brazil_native_sources = ("gupy_search", "github:backend-br/", "github:dados-br/", "github:frontendbr/", "github:react-brasil/", "jooble_br", "adzuna_br", "whatsapp:")
+    def _is_brazil_job(self, job: JobPosting, recruiter_email: str = "") -> bool:
+        """
+        Accepts only Brazilian job postings; rejects international/foreign postings.
+        IMPORTANT: inspects ONLY the job's real content (NOT synthetic default collector locations like 'Brasil / Remoto').
+        """
+        raw_loc = (job.location or "").strip()
+        synthetic_locs = {"brasil / remoto", "brasil / conforme mensagem", "brasil / conforme anúncio", "brasil"}
+        effective_loc = "" if raw_loc.lower() in synthetic_locs else raw_loc
+        real_text = f"{job.title}\n{job.company}\n{effective_loc}\n{job.description}\n{job.url}\n{recruiter_email}"
+        norm_real = _strip_accents(real_text).lower()
+
+        brazil_native_sources = (
+            "gupy_search",
+            "github:backend-br/",
+            "github:dados-br/",
+            "github:frontendbr/",
+            "github:react-brasil/",
+            "jooble_br",
+            "adzuna_br",
+            "whatsapp:",
+        )
         is_br_source = any(job.source.startswith(pref) for pref in brazil_native_sources)
 
-        has_foreign = bool(FOREIGN_LOCATION_PATTERN.search(norm_text))
-        has_brazil = bool(BRAZIL_SIGNAL_PATTERN.search(norm_text))
-        explicit_brazil_name = bool(re.search(r"\b(brasil|brazil|br\b|\.com\.br|gupy\.io|clt|r\$)", norm_text))
+        has_foreign = bool(FOREIGN_LOCATION_PATTERN.search(norm_real))
+        has_brazil = bool(BRAZIL_SIGNAL_PATTERN.search(norm_real))
+        explicit_brazil_name = bool(re.search(r"(\b(?:brasil|brazil|clt)\b|\.com\.br\b|gupy\.io|r\$\s*\d)", norm_real))
 
         if has_foreign and not explicit_brazil_name:
             return False

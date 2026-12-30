@@ -192,3 +192,78 @@ def test_whatsapp_splits_multi_job_digest_and_ignores_discord_invite():
     assert items[0].apply_url.startswith("https://trilhadev.com.br/vaga/estagio")
     assert items[1].title == "Desenvolvedor(a) Backend Javascript (Node.js) Jr"
     assert items[2].title == "Staff Software Engineer"
+
+
+def test_matcher_blocks_india_even_with_synthetic_location_and_blocks_non_tech_and_exclusive_pcd(tmp_path: Path):
+    from vaga_agent.appliers.browser_applier import detect_human_gate
+    from vaga_agent.browser_lock import is_manual_control_active, set_manual_control
+
+    matcher = JobMatcher(_make_settings(tmp_path))
+
+    # Foreign India job with synthetic default location "Brasil / Remoto" -> MUST BE REJECTED!
+    india_job = JobPosting(
+        external_id="in_1",
+        source="linkedin_posts",
+        title="#hiring #backend #python #node #mumbai #immediatejoiner",
+        company="Recrutador LinkedIn",
+        location="Brasil / Remoto",
+        url="https://www.linkedin.com/posts/india-1",
+        recruiter_email="somya@buzzhire.in",
+        description="Hiring for a Backend software engineer role with a Mumbai based SaaS startup. Python, Node.",
+        track_hint="backend",
+    )
+    ev_in, st_in = matcher.evaluate(india_job)
+    assert st_in == JobStatus.REJECTED
+
+    # Exclusive affirmative PCD job -> rejected (non-PCD profile), while inclusive "PcDs são sempre bem-vindas" stays allowed!
+    pcd_excl = JobPosting(
+        external_id="pcd_1",
+        source="jooble_br",
+        title="Estágio em Dados [Vaga Afirmativa PCD]",
+        company="EmpresaX",
+        location="Brasil",
+        url="https://exemplo.com.br/vaga/pcd",
+        description="Vaga afirmativa exclusiva para PCD em análise de dados e SQL.",
+        track_hint="data",
+    )
+    _, st_pcd = matcher.evaluate(pcd_excl)
+    assert st_pcd == JobStatus.REJECTED
+
+    pcd_incl = JobPosting(
+        external_id="pcd_2",
+        source="gupy_search",
+        title="Estágio em Análise de Dados e IA",
+        company="InstitutoTech",
+        location="Remoto - Brasil",
+        url="https://instituto.gupy.io/jobs/123",
+        description="PcDs são sempre bem-vindas. Estágio 100% remoto em Análise de Dados, SQL, Python e IA.",
+        track_hint="data",
+    )
+    _, st_incl = matcher.evaluate(pcd_incl)
+    assert st_incl == JobStatus.READY_TO_APPLY
+
+    # Non-tech title -> rejected even if description mentions "Excel" / "dados"
+    sales_job = JobPosting(
+        external_id="sales_1",
+        source="jooble_br",
+        title="Estágio em Vendas Regionais | Curitiba - Paraná",
+        company="EmpresaY",
+        location="Brasil",
+        url="https://br.jooble.org/jdp/123",
+        description="Atuar na área de vendas utilizando Excel para analisar dados comerciais.",
+        track_hint="data",
+    )
+    _, st_sales = matcher.evaluate(sales_job)
+    assert st_sales == JobStatus.REJECTED
+
+    # Passive recaptcha script in <head> is NOT a visible challenge, while actual Turnstile/reCAPTCHA widgets ARE paused!
+    assert detect_human_gate("Estágio Dev Front End", '<script src="https://www.google.com/recaptcha/api.js"></script>') is None
+    assert detect_human_gate("Verifique se você é humano", "<div>challenge</div>") is not None
+    assert detect_human_gate("Loading", '<div class="cf-turnstile"></div>') is not None
+
+    # Manual noVNC pause lock works cleanly
+    assert is_manual_control_active(tmp_path) is False
+    set_manual_control(tmp_path, True, "test")
+    assert is_manual_control_active(tmp_path) is True
+    set_manual_control(tmp_path, False)
+    assert is_manual_control_active(tmp_path) is False

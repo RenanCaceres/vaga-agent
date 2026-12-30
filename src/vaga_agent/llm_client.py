@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from typing import Any
 
 import httpx
@@ -31,9 +32,13 @@ class LLMClient:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self._last_call_ts: float = 0.0
+        self._cooldown_until: float = 0.0
 
     @property
     def is_available(self) -> bool:
+        if time.monotonic() < self._cooldown_until:
+            return False
         if self.settings.llm_provider == "gemini" and self.settings.gemini_api_key:
             return True
         if self.settings.llm_provider == "openai" and self.settings.openai_api_key:
@@ -63,8 +68,14 @@ class LLMClient:
         return _extract_json_block(raw)
 
     def _call_gemini(self, system_prompt: str, user_prompt: str, temperature: float) -> str:
+        # Gentle pacing to stay within Gemini free-tier RPM limits
+        elapsed = time.monotonic() - self._last_call_ts
+        if elapsed < 1.5:
+            time.sleep(1.5 - elapsed)
+        self._last_call_ts = time.monotonic()
+
         fallback_chain: list[str] = []
-        for m in (self.settings.gemini_model, "gemini-flash-lite-latest", "gemini-3.5-flash-lite"):
+        for m in (self.settings.gemini_model, "gemini-flash-lite-latest", "gemini-3.1-flash-lite"):
             if m and m not in fallback_chain:
                 fallback_chain.append(m)
 
@@ -74,6 +85,7 @@ class LLMClient:
             "generationConfig": {"temperature": temperature, "maxOutputTokens": 1200},
         }
         last_err: Exception | None = None
+        got_rate_limit = False
         with httpx.Client(timeout=35.0) as client:
             for model_name in fallback_chain:
                 url = (
@@ -88,9 +100,14 @@ class LLMClient:
                         raise ValueError("Empty Gemini response")
                     parts = candidates[0].get("content", {}).get("parts", [])
                     return "".join(p.get("text", "") for p in parts).strip()
+                if resp.status_code == 429:
+                    got_rate_limit = True
                 last_err = RuntimeError(f"Gemini {model_name} HTTP {resp.status_code}: {resp.text[:160]}")
                 if resp.status_code not in (404, 429, 503):
                     raise last_err
+        if got_rate_limit:
+            self._cooldown_until = time.monotonic() + 60.0
+            logger.info("Gemini hit HTTP 429 rate limit; pausing LLM calls for 60s (using deterministic fallback).")
         raise last_err or RuntimeError("All Gemini models failed")
 
     def _call_openai(self, system_prompt: str, user_prompt: str, temperature: float) -> str:

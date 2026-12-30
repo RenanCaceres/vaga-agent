@@ -6,7 +6,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
-from ..browser_lock import BROWSER_PROFILE_LOCK
+from ..browser_lock import BROWSER_PROFILE_LOCK, is_manual_control_active
 from ..config import Settings
 from ..database import Database
 from ..email_service import EmailService
@@ -16,16 +16,26 @@ from ..telegram_service import TelegramService
 
 logger = logging.getLogger(__name__)
 
-# Real security/anti-bot gates ONLY: if ANY appear, immediately PAUSE — NEVER bypass!
-CAPTCHA_AND_GATE_SIGNALS = (
-    "recaptcha",
-    "hcaptcha",
-    "cf-turnstile",
-    "challenges.cloudflare.com",
+# Real security/anti-bot gates ONLY: if ANY appear visibly, immediately PAUSE — NEVER bypass!
+CAPTCHA_TEXT_SIGNALS = (
     "verify you are human",
     "verifique se você é humano",
     "não sou um robô",
     "i'm not a robot",
+    "checking if the site connection is secure",
+    "um momento…",
+    "just a moment...",
+    "attention required! | cloudflare",
+)
+
+CAPTCHA_HTML_WIDGET_SIGNALS = (
+    "recaptcha/api2/anchor",
+    "recaptcha/api2/bframe",
+    "hcaptcha.com/1/api.js",
+    "challenges.cloudflare.com/turnstile",
+    "cf-turnstile",
+    "class=\"g-recaptcha\"",
+    "class='g-recaptcha'",
 )
 
 LOGIN_WALL_SIGNALS = (
@@ -64,8 +74,11 @@ GUPY_SUCCESS_SIGNALS = (
 def detect_human_gate(page_text: str, page_html: str) -> str | None:
     low_html = (page_html or "").lower()
     low_text = (page_text or "").lower()
-    for sig in CAPTCHA_AND_GATE_SIGNALS:
-        if sig in low_html or sig in low_text:
+    for sig in CAPTCHA_TEXT_SIGNALS:
+        if sig in low_text:
+            return f"Detectado CAPTCHA / desafio anti-bot ({sig}). Pausado sem burlar."
+    for sig in CAPTCHA_HTML_WIDGET_SIGNALS:
+        if sig in low_html:
             return f"Detectado CAPTCHA / desafio anti-bot ({sig}). Pausado sem burlar."
     for sig in LOGIN_WALL_SIGNALS:
         if sig in low_text:
@@ -126,6 +139,20 @@ class BrowserApplier:
                 notes="Bloqueio de segurança: vaga PJ separada para sua análise manual.",
             )
             return JobStatus.PJ_MANUAL_REVIEW
+
+        # Respect manual noVNC lock so the daemon NEVER fights the user over Chromium!
+        if is_manual_control_active(self.settings.data_dir):
+            logger.info("BrowserApplier paused for job #%d (MANUAL_CONTROL.lock active — user controlling noVNC)", job_id)
+            return JobStatus.READY_TO_APPLY
+
+        # Non-HTTP pseudo-URLs (e.g., WhatsApp text-only messages without web link)
+        if not apply_url.lower().startswith(("http://", "https://")):
+            self.db.update_job_status(
+                job_id,
+                JobStatus.WAITING_HUMAN,
+                notes="Vaga sem link web externo (consulte a mensagem original no WhatsApp; PDF pronto).",
+            )
+            return JobStatus.WAITING_HUMAN
 
         # Protect LinkedIn account: never run automated browser clicks on linkedin.com
         if "linkedin.com" in apply_url.lower():
@@ -199,7 +226,20 @@ class BrowserApplier:
                     page = context.new_page()
                     page.set_default_timeout(20000)
                     page.goto(apply_url, wait_until="domcontentloaded")
-                    page.wait_for_timeout(2200)
+                    if is_gupy:
+                        # Gupy is a heavy React/Next.js SPA — wait for real content (not the initial spinner!)
+                        try:
+                            page.wait_for_selector(
+                                'h1, form, button:has-text("Candidatar"), input[type="email"], input[name*="cpf"]',
+                                timeout=12000,
+                            )
+                        except Exception:
+                            pass
+                        page.wait_for_timeout(1500)
+                    else:
+                        page.wait_for_timeout(2500)
+
+                    self._dismiss_cookie_banner(page)
 
                     if is_gupy:
                         status = self._run_gupy_registration(page, job_row, apply_url, pdf_path_str, contract, work_mode)
@@ -550,9 +590,34 @@ class BrowserApplier:
                 if txt:
                     return txt
         name = (el.get_attribute("name") or "").strip()
-        return placeholder or name
+        if placeholder or name:
+            return placeholder or name
+        el_type = (el.get_attribute("type") or "").strip().lower()
+        if el_type == "tel":
+            return "celular"
+        if el_type == "email":
+            return "email"
+        return ""
+
+    def _dismiss_cookie_banner(self, page: Any) -> None:
+        """Dismisses cookie consent banners (e.g., OneTrust on Gupy) that can obscure form submit buttons."""
+        for sel in (
+            'button#onetrust-accept-btn-handler',
+            'button:has-text("Aceitar Cookies")',
+            'button:has-text("Aceitar todos os cookies")',
+            'button:has-text("Aceitar todos")',
+        ):
+            try:
+                loc = page.locator(sel)
+                if loc.count() > 0 and loc.first.is_visible():
+                    loc.first.click(timeout=2000)
+                    page.wait_for_timeout(400)
+                    return
+            except Exception:
+                continue
 
     def _notify_human_pause(self, job_row: dict[str, Any], apply_url: str, reason: str, pdf_path: str) -> None:
+        job_id = int(job_row["id"])
         if not self.settings.dry_run:
             self.email.send_human_action_alert(
                 job_title=job_row["title"],
@@ -563,8 +628,10 @@ class BrowserApplier:
             )
         if self.telegram:
             self.telegram.send_text(
-                f"⏸️ Ação humana necessária: {job_row['title']} ({job_row['company']})\n"
-                f"Motivo: {reason}\nLink: {apply_url}\nnoVNC: {self.settings.novnc_public_url}"
+                f"⏸️ Ação humana necessária (#{job_id}): {job_row['title']} ({job_row['company']})\n"
+                f"Motivo: {reason}\nLink: {apply_url}\n\n"
+                f"💡 Você pode abrir o link direto no seu navegador OU assumir o noVNC sem a IA mexer rodando:\n"
+                f"docker exec -it vaga-agent-24x7 vaga-agent open-novnc --job-id {job_id}"
             )
 
     @staticmethod

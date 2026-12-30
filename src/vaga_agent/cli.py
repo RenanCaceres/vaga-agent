@@ -21,6 +21,8 @@ def _setup_logging(verbose: bool = False) -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     logging.getLogger("weasyprint.progress").setLevel(logging.WARNING)
+    logging.getLogger("fontTools").setLevel(logging.WARNING)
+    logging.getLogger("weasyprint").setLevel(logging.ERROR)
 
 
 def _generate_sample_resumes(settings) -> list[str]:
@@ -83,9 +85,17 @@ def main() -> None:
     sub.add_parser("tailor-samples", help="Gera 3 currículos PDF de exemplo (IA, Back-end e Dados)")
     login_p = sub.add_parser(
         "browser-login",
-        help="Abre o Chromium persistente no noVNC para você logar manualmente na Gupy / portais uma única vez",
+        help="Pausa a IA no navegador e abre o Chromium persistente no noVNC para login manual (ex.: Gupy)",
     )
     login_p.add_argument("--url", default="https://portal.gupy.io", help="URL inicial para login manual")
+    novnc_p = sub.add_parser(
+        "open-novnc",
+        help="Pausa a IA no navegador e abre uma vaga ou URL específica no noVNC com controle exclusivo para você",
+    )
+    novnc_p.add_argument("--job-id", type=int, default=None, help="ID da vaga no banco SQLite para abrir no noVNC")
+    novnc_p.add_argument("--url", default="", help="URL personalizada para abrir no noVNC")
+    sub.add_parser("pause-browser", help="Pausa apenas o uso do navegador/noVNC pela IA até você rodar resume-browser")
+    sub.add_parser("resume-browser", help="Libera o navegador/noVNC de volta para a IA continuar aplicando")
     sub.add_parser(
         "whatsapp-login",
         help="Abre o WhatsApp Web no Chromium persistente (noVNC) para você escanear o QR Code uma única vez",
@@ -105,25 +115,84 @@ def main() -> None:
         print(json.dumps({"generated_samples": paths}, indent=2, ensure_ascii=False))
         return
 
-    if args.command in ("browser-login", "whatsapp-login"):
-        from playwright.sync_api import sync_playwright  # type: ignore
+    if args.command == "pause-browser":
+        from .browser_lock import set_manual_control
 
-        target_url = "https://web.whatsapp.com" if args.command == "whatsapp-login" else args.url
+        lock_file = set_manual_control(settings.data_dir, True, "manual pause-browser")
+        print(f"⏸️ Navegador da IA PAUSADO ({lock_file}). O noVNC está livre para você!")
+        print("Quando terminar, rode: vaga-agent resume-browser")
+        return
+
+    if args.command == "resume-browser":
+        from .browser_lock import set_manual_control
+
+        set_manual_control(settings.data_dir, False)
+        print("▶️ Navegador da IA LIBERADO! O agente voltará a processar a fila no próximo ciclo.")
+        return
+
+    if args.command in ("browser-login", "whatsapp-login", "open-novnc"):
+        import time
+        from playwright.sync_api import sync_playwright  # type: ignore
+        from .browser_lock import set_manual_control
+        from .database import Database
+        from .models import JobStatus
+
+        job_id = getattr(args, "job_id", None)
+        target_url = ""
+        db = Database(settings.db_path)
+
+        if args.command == "whatsapp-login":
+            target_url = "https://web.whatsapp.com"
+        elif job_id is not None:
+            row = db.get_job(job_id)
+            if not row:
+                print(f"Vaga #{job_id} não encontrada no banco SQLite.")
+                return
+            target_url = (row.get("apply_url") or row.get("url") or "").strip()
+            print(f"Vaga #{job_id}: {row['title']} ({row['company']})")
+            if row.get("resume_pdf_path"):
+                print(f"Currículo PDF pronto: {row['resume_pdf_path']}")
+        else:
+            target_url = getattr(args, "url", "") or "https://portal.gupy.io"
+
         settings.browser_profile_dir.mkdir(parents=True, exist_ok=True)
-        print(f"Abrindo Chromium persistente em {target_url}")
-        print(f"Acesse o noVNC em {settings.novnc_public_url}, faça login (ou escaneie o QR Code) e volte aqui.")
-        with sync_playwright() as p:
-            ctx = p.chromium.launch_persistent_context(
-                user_data_dir=str(settings.browser_profile_dir),
-                headless=False,
-                viewport={"width": 1366, "height": 860},
-                locale="pt-BR",
-            )
-            page = ctx.new_page()
-            page.goto(target_url, wait_until="domcontentloaded")
-            input("Pressione ENTER aqui depois de concluir o login no noVNC para salvar a sessão...")
-            ctx.close()
-        print("Sessão salva com sucesso em", settings.browser_profile_dir)
+        set_manual_control(settings.data_dir, True, f"{args.command} {target_url[:80]}")
+        print("⏸️ Automação de navegador da IA PAUSADA automaticamente enquanto você usa o noVNC.")
+        try:
+            # Wait briefly if the 24/7 daemon was finishing a Chromium step on the same profile
+            singleton_lock = settings.browser_profile_dir / "SingletonLock"
+            for _ in range(15):
+                if not singleton_lock.exists():
+                    break
+                print("Aguardando o daemon encerrar a aba atual do Chromium...")
+                time.sleep(2)
+
+            print(f"Abrindo Chromium persistente em {target_url}")
+            print(f"Acesse o noVNC em {settings.novnc_public_url} — agora só VOCÊ controla a tela.")
+            with sync_playwright() as p:
+                ctx = p.chromium.launch_persistent_context(
+                    user_data_dir=str(settings.browser_profile_dir),
+                    headless=False,
+                    viewport={"width": 1366, "height": 860},
+                    locale="pt-BR",
+                )
+                page = ctx.new_page()
+                if target_url:
+                    page.goto(target_url, wait_until="domcontentloaded")
+                input("Pressione ENTER aqui quando terminar no noVNC (a IA voltará a rodar depois)...")
+                ctx.close()
+
+            if job_id is not None:
+                ans = input("Você concluiu a candidatura dessa vaga? [s=sim (marcar aplicada) / r=re-tentar IA / n=manter pausada]: ").strip().lower()
+                if ans in ("s", "sim", "y", "yes"):
+                    db.update_job_status(job_id, JobStatus.APPLIED_BROWSER, notes="Concluída manualmente no noVNC.", mark_applied=True)
+                    print(f"✅ Vaga #{job_id} marcada como APLICADA_PORTAL.")
+                elif ans in ("r", "retry"):
+                    db.update_job_status(job_id, JobStatus.READY_TO_APPLY, notes="Recolocada na fila após validação manual no noVNC.")
+                    print(f"🔁 Vaga #{job_id} recolocada na fila da IA.")
+        finally:
+            set_manual_control(settings.data_dir, False)
+            print("▶️ Sessão salva e automação da IA LIBERADA novamente!")
         return
 
     if args.command == "waha-groups":

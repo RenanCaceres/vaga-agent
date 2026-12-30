@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from bs4 import BeautifulSoup
 
@@ -70,9 +70,15 @@ def parse_job_alert_html(subject: str, html_body: str, sender: str = "") -> list
         low_href = href.lower()
         if not any(hint in low_href for hint in JOB_URL_HINTS):
             continue
-        # Strip tracking query params for clean dedup on LinkedIn job URLs
+        # Strip tracking query params for clean dedup on LinkedIn and Indeed job URLs
         parsed = urlparse(href)
-        clean_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}" if "linkedin.com" in low_href else href
+        if "linkedin.com" in low_href:
+            clean_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+        elif "indeed.com" in low_href:
+            jk = (parse_qs(parsed.query).get("jk") or [""])[0]
+            clean_url = f"{parsed.scheme}://{parsed.netloc}/viewjob?jk={jk}" if jk else href
+        else:
+            clean_url = href
         if clean_url in seen:
             continue
 

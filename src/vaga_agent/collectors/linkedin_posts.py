@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 
 from ..config import Settings
 from ..matcher import (
@@ -14,6 +15,13 @@ from ..search_client import SearchClient
 from .base import BaseCollector
 
 logger = logging.getLogger(__name__)
+
+LINKEDIN_HIRING_INTENT_RE = re.compile(
+    r"\b(vaga[s]?|est[aá]gio|estagi[aá]ri[oa]|oportunidade[s]?|contratando|contrata-se|"
+    r"estamos\s+buscando|buscamos|processo\s+seletivo|envie\s+seu\s+curr[ií]culo|"
+    r"enviar\s+(?:o\s+)?(?:curr[ií]culo|cv)|candidat(?:e-se|ar-se)|hiring|we're\s+hiring|we\s+are\s+hiring)\b",
+    re.IGNORECASE,
+)
 
 
 def parse_linkedin_post_item(
@@ -57,7 +65,7 @@ def parse_linkedin_post_item(
         source="linkedin_posts",
         title=clean_title or "Post de Recrutador no LinkedIn",
         company=f"Post LinkedIn ({recruiter_name})" if recruiter_name else "Recrutador LinkedIn",
-        location="Brasil / Remoto",
+        location="",
         url=url,
         apply_url=apply_url,
         recruiter_email=recruiter_email,
@@ -98,6 +106,9 @@ class LinkedInPostsCollector(BaseCollector):
             for item in raw_items:
                 url = (item.get("link") or "").strip()
                 if not url or url in seen_urls or "linkedin.com" not in url.lower():
+                    continue
+                combined = f"{item.get('title', '')}\n{item.get('snippet', '')}"
+                if not LINKEDIN_HIRING_INTENT_RE.search(combined):
                     continue
                 seen_urls.add(url)
                 results.append(
