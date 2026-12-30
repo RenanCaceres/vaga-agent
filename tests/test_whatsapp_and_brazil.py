@@ -117,3 +117,17 @@ def test_whatsapp_jobs_only_extracts_gupy_link():
     assert jp is not None
     assert jp.apply_url == "https://techbr.gupy.io/jobs/9988776"
     assert jp.apply_channel == ApplyChannel.EXTERNAL_LINK
+
+
+def test_waha_group_matching_by_name_and_chat_id():
+    from vaga_agent.collectors.whatsapp_groups import match_waha_group
+
+    waha_groups = [
+        {"id": "1203630001@g.us", "name": "🚀 Vagas de TI — Brasil"},
+        {"id": "1203630002@g.us", "name": "Comunidade Dev PR (Fórum)"},
+    ]
+    m1 = match_waha_group({"name": "Vagas de TI"}, waha_groups)
+    assert m1 is not None and m1["id"] == "1203630001@g.us"
+
+    m2 = match_waha_group({"chat_id": "1203630002@g.us", "name": "Qualquer"}, waha_groups)
+    assert m2 is not None and m2["id"] == "1203630002@g.us"

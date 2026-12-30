@@ -3,9 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from .models import JobPosting, JobStatus, MatchEvaluation, PendingQuestion
 
@@ -224,24 +225,43 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def count_applied_today(self, channel_status: JobStatus, day_prefix: str | None = None) -> int:
-        prefix = day_prefix or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    @staticmethod
+    def _local_day_utc_bounds(day_iso: str | None, tz_name: str = "America/Sao_Paulo") -> tuple[str, str]:
+        tz = ZoneInfo(tz_name)
+        day_str = day_iso or datetime.now(tz).strftime("%Y-%m-%d")
+        start_local = datetime.fromisoformat(f"{day_str}T00:00:00").replace(tzinfo=tz)
+        end_local = start_local + timedelta(days=1)
+        return (
+            start_local.astimezone(timezone.utc).isoformat(),
+            end_local.astimezone(timezone.utc).isoformat(),
+        )
+
+    def count_applied_today(
+        self,
+        channel_status: JobStatus,
+        day_prefix: str | None = None,
+        tz_name: str = "America/Sao_Paulo",
+    ) -> int:
+        start_utc, end_utc = self._local_day_utc_bounds(day_prefix, tz_name)
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT COUNT(*) AS c FROM jobs WHERE status = ? AND applied_at LIKE ?",
-                (channel_status.value, f"{prefix}%"),
+                "SELECT COUNT(*) AS c FROM jobs WHERE status = ? AND applied_at >= ? AND applied_at < ?",
+                (channel_status.value, start_utc, end_utc),
             ).fetchone()
             return int(row["c"]) if row else 0
 
-    def get_daily_summary_jobs(self, day_prefix: str) -> list[dict[str, Any]]:
+    def get_daily_summary_jobs(self, day_prefix: str, tz_name: str = "America/Sao_Paulo") -> list[dict[str, Any]]:
+        start_utc, end_utc = self._local_day_utc_bounds(day_prefix, tz_name)
         with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM jobs
-                WHERE discovered_at LIKE ? OR updated_at LIKE ? OR applied_at LIKE ?
+                WHERE (discovered_at >= ? AND discovered_at < ?)
+                   OR (updated_at >= ? AND updated_at < ?)
+                   OR (applied_at >= ? AND applied_at < ?)
                 ORDER BY priority ASC, match_score DESC, id DESC
                 """,
-                (f"{day_prefix}%", f"{day_prefix}%", f"{day_prefix}%"),
+                (start_utc, end_utc, start_utc, end_utc, start_utc, end_utc),
             ).fetchall()
             return [dict(r) for r in rows]
 

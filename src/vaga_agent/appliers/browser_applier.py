@@ -144,7 +144,7 @@ class BrowserApplier:
             )
             return JobStatus.WAITING_HUMAN
 
-        applied_today = self.db.count_applied_today(JobStatus.APPLIED_BROWSER)
+        applied_today = self.db.count_applied_today(JobStatus.APPLIED_BROWSER, tz_name=self.settings.timezone)
         if applied_today >= self.settings.max_browser_applications_per_day:
             self.db.update_job_status(
                 job_id,

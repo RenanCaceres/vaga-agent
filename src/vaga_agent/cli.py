@@ -90,6 +90,10 @@ def main() -> None:
         "whatsapp-login",
         help="Abre o WhatsApp Web no Chromium persistente (noVNC) para você escanear o QR Code uma única vez",
     )
+    sub.add_parser(
+        "waha-groups",
+        help="Lista os grupos disponíveis na sua sessão WAHA (nome exato e chat_id @g.us) para preencher whatsapp_groups.yaml",
+    )
     sub.add_parser("status", help="Exibe contagem atual de vagas e perguntas abertas no banco SQLite")
 
     args = parser.parse_args()
@@ -120,6 +124,17 @@ def main() -> None:
             input("Pressione ENTER aqui depois de concluir o login no noVNC para salvar a sessão...")
             ctx.close()
         print("Sessão salva com sucesso em", settings.browser_profile_dir)
+        return
+
+    if args.command == "waha-groups":
+        from .collectors.whatsapp_groups import WAHAReadOnlyClient
+
+        if not settings.waha_base_url:
+            print("WAHA_BASE_URL não configurado no .env.")
+            return
+        client = WAHAReadOnlyClient(settings.waha_base_url, settings.waha_api_key, settings.waha_session)
+        groups = client.list_groups()
+        print(json.dumps({"session": settings.waha_session, "total_groups": len(groups), "groups": groups}, indent=2, ensure_ascii=False))
         return
 
     orch = VagaOrchestrator(settings)

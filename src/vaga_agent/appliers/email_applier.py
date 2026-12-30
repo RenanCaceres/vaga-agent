@@ -46,7 +46,7 @@ class EmailApplier:
             self.db.update_job_status(job_id, JobStatus.ERROR, notes="PDF personalizado não encontrado.")
             return JobStatus.ERROR
 
-        sent_today = self.db.count_applied_today(JobStatus.APPLIED_EMAIL)
+        sent_today = self.db.count_applied_today(JobStatus.APPLIED_EMAIL, tz_name=self.settings.timezone)
         if sent_today >= self.settings.max_email_applications_per_day:
             self.db.update_job_status(
                 job_id,

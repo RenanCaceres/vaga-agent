@@ -5,6 +5,9 @@ import logging
 import re
 import unicodedata
 from typing import Any
+from urllib.parse import quote
+
+import httpx
 
 from ..browser_lock import BROWSER_PROFILE_LOCK
 from ..config import Settings
@@ -47,7 +50,7 @@ STRUCTURE_SIGNAL_RE = re.compile(
 
 
 def _norm(text: str) -> str:
-    return "".join(c for c in unicodedata.normalize("NFKD", text or "") if not unicodedata.combining(c)).lower()
+    return "".join(c for c in unicodedata.normalize("NFKD", text or "") if not unicodedata.combining(c)).lower().strip()
 
 
 def looks_like_whatsapp_job(text: str, mode: str = "jobs_only") -> tuple[bool, str]:
@@ -69,7 +72,6 @@ def looks_like_whatsapp_job(text: str, mode: str = "jobs_only") -> tuple[bool, s
     has_apply_way = bool(emails or urls)
 
     if mode == "forum":
-        # Strict threshold for mixed forum/chat groups
         if hiring_hits == 0:
             return False, "sem sinais de vaga em grupo fórum"
         if not has_apply_way and structure_hits < 2:
@@ -78,7 +80,6 @@ def looks_like_whatsapp_job(text: str, mode: str = "jobs_only") -> tuple[bool, s
             return False, "parece pergunta de fórum"
         return True, "candidata a vaga em fórum"
 
-    # jobs_only group: still filter out admin announcements/greetings without job info
     if hiring_hits == 0 and not has_apply_way:
         return False, "mensagem sem sinais de vaga ou link/e-mail"
     return True, "vaga em grupo dedicado"
@@ -107,12 +108,10 @@ def parse_whatsapp_job_message(
     recruiter_email = emails[0] if emails else ""
     apply_url = urls[0] if urls else ""
 
-    # Derive reasonable default title from first meaningful line
     lines = [ln.strip(" •-*🔥🚀📢💼✨[]") for ln in clean.splitlines() if len(ln.strip()) >= 6]
     title = (lines[0] if lines else clean)[:115]
     company = f"WhatsApp ({group_name})"
 
-    # For forum groups, ask LLM to confirm it's genuinely an open job posting and extract clean metadata
     if mode == "forum" and llm is not None and llm.is_available:
         verified = _verify_forum_message_with_llm(llm, group_name, clean)
         if verified is not None:
@@ -138,7 +137,6 @@ def parse_whatsapp_job_message(
     else:
         channel = ApplyChannel.UNKNOWN
 
-    # Stable dedup URL/id based on apply_url or message content hash
     msg_hash = hashlib.sha256(f"{group_name}|{clean[:400]}".encode("utf-8")).hexdigest()[:16]
     canonical_url = apply_url or f"whatsapp://group/{hashlib.sha256(group_name.encode('utf-8')).hexdigest()[:8]}/{msg_hash}"
 
@@ -172,11 +170,114 @@ def _verify_forum_message_with_llm(llm: LLMClient, group_name: str, text: str) -
     return llm.complete_json(sys_prompt, user_prompt, temperature=0.0)
 
 
+class WAHAReadOnlyClient:
+    """
+    Strictly READ-ONLY client for an existing WAHA (WhatsApp HTTP API) container.
+    Never sends messages — only lists groups and fetches recent messages from configured groups.
+    """
+
+    def __init__(self, base_url: str, api_key: str = "", session: str = "default") -> None:
+        self.base_url = base_url.rstrip("/")
+        self.session = session
+        self.headers: dict[str, str] = {"Accept": "application/json"}
+        if api_key:
+            self.headers["X-Api-Key"] = api_key
+
+    def list_groups(self) -> list[dict[str, str]]:
+        """Returns normalized list of {'id': '...@g.us', 'name': '...'} from WAHA."""
+        out: list[dict[str, str]] = []
+        seen: set[str] = set()
+        with httpx.Client(timeout=20.0, headers=self.headers) as client:
+            # Try dedicated /groups endpoint first, fallback to /chats filtering @g.us
+            raw_list: list[Any] = []
+            for path in (f"/api/{self.session}/groups", f"/api/{self.session}/chats"):
+                try:
+                    resp = client.get(f"{self.base_url}{path}")
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        if isinstance(data, list):
+                            raw_list = data
+                            break
+                        if isinstance(data, dict):
+                            # Some WAHA engines return {id: group_obj} map
+                            raw_list = list(data.values())
+                            break
+                except Exception as exc:
+                    logger.debug("WAHA %s failed: %s", path, exc)
+
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            raw_id = item.get("id") or item.get("JID") or ""
+            if isinstance(raw_id, dict):
+                raw_id = raw_id.get("_serialized") or ""
+            chat_id = str(raw_id).strip()
+            if not chat_id.endswith("@g.us") or chat_id in seen:
+                continue
+            name = str(
+                item.get("subject")
+                or item.get("name")
+                or item.get("Name")
+                or (item.get("groupMetadata") or {}).get("subject")
+                or chat_id
+            ).strip()
+            seen.add(chat_id)
+            out.append({"id": chat_id, "name": name})
+        return out
+
+    def get_group_messages(self, chat_id: str, limit: int = 25) -> list[str]:
+        """Fetches recent message texts from a WhatsApp group via WAHA (read-only)."""
+        encoded_id = quote(chat_id, safe="")
+        url = f"{self.base_url}/api/{self.session}/chats/{encoded_id}/messages"
+        with httpx.Client(timeout=25.0, headers=self.headers) as client:
+            resp = client.get(url, params={"limit": limit, "downloadMedia": "false"})
+            resp.raise_for_status()
+            raw_msgs = resp.json()
+
+        texts: list[str] = []
+        if not isinstance(raw_msgs, list):
+            return texts
+        for m in raw_msgs:
+            if not isinstance(m, dict):
+                continue
+            body = str(m.get("body") or "").strip()
+            if not body:
+                # Some media messages store text in _data.caption
+                data_obj = m.get("_data") or {}
+                if isinstance(data_obj, dict):
+                    body = str(data_obj.get("caption") or "").strip()
+            if body:
+                texts.append(body)
+        return texts
+
+
+def match_waha_group(configured_group: dict[str, Any], waha_groups: list[dict[str, str]]) -> dict[str, str] | None:
+    """Matches a configured YAML group entry by explicit chat_id or normalized name."""
+    target_id = str(configured_group.get("chat_id") or "").strip()
+    if target_id:
+        for g in waha_groups:
+            if g["id"] == target_id:
+                return g
+        return {"id": target_id, "name": str(configured_group.get("name") or target_id)}
+
+    target_name = _norm(str(configured_group.get("name") or ""))
+    if not target_name:
+        return None
+    for g in waha_groups:
+        if _norm(g["name"]) == target_name:
+            return g
+    for g in waha_groups:
+        if target_name in _norm(g["name"]) or _norm(g["name"]) in target_name:
+            return g
+    return None
+
+
 class WhatsAppGroupsCollector(BaseCollector):
     """
-    Strictly READ-ONLY WhatsApp Web group monitor using Renan's persistent Chromium profile in Docker.
-    NEVER sends messages on WhatsApp — only opens configured groups, reads recent messages,
-    identifies real job postings (even inside noisy forum groups), and feeds them into the pipeline.
+    Strictly READ-ONLY WhatsApp group monitor supporting TWO backends:
+      1. WAHA REST API (preferred when WAHA_BASE_URL is set — reuses your existing WAHA container
+         with zero extra Chromium RAM and zero QR rescan!).
+      2. Playwright Chromium persistent profile (fallback when WAHA is not configured).
     """
 
     name = "whatsapp_groups"
@@ -200,15 +301,57 @@ class WhatsAppGroupsCollector(BaseCollector):
         if not groups:
             return []
 
+        max_msgs = int(cfg.get("max_messages_per_group", 25))
+        if self.settings.waha_base_url:
+            return self._collect_via_waha(groups, max_msgs)
+        return self._collect_via_playwright(groups, max_msgs)
+
+    def _collect_via_waha(self, groups: list[dict[str, Any]], max_msgs: int) -> list[JobPosting]:
+        client = WAHAReadOnlyClient(
+            base_url=self.settings.waha_base_url,
+            api_key=self.settings.waha_api_key,
+            session=self.settings.waha_session,
+        )
+        postings: list[JobPosting] = []
+        try:
+            waha_groups = client.list_groups()
+        except Exception as exc:
+            logger.warning("WAHA list_groups failed (%s): %s", self.settings.waha_base_url, exc)
+            return []
+
+        for grp in groups:
+            g_mode = str(grp.get("mode") or "jobs_only").strip().lower()
+            g_track = str(grp.get("track_hint") or "backend").strip().lower()
+            matched = match_waha_group(grp, waha_groups)
+            if not matched:
+                logger.warning("WAHA group '%s' not found (run `vaga-agent waha-groups` to check exact names)", grp.get("name"))
+                continue
+            try:
+                messages = client.get_group_messages(matched["id"], limit=max_msgs)
+                for msg_text in messages:
+                    jp = parse_whatsapp_job_message(
+                        group_name=matched["name"],
+                        message_text=msg_text,
+                        mode=g_mode,
+                        track_hint=g_track,
+                        llm=self.llm,
+                    )
+                    if jp:
+                        postings.append(jp)
+            except Exception as exc:
+                logger.warning("Failed reading WAHA group '%s' (%s): %s", matched["name"], matched["id"], exc)
+
+        logger.info("WhatsAppGroupsCollector (WAHA) extracted %d job postings across %d groups", len(postings), len(groups))
+        return postings
+
+    def _collect_via_playwright(self, groups: list[dict[str, Any]], max_msgs: int) -> list[JobPosting]:
         try:
             from playwright.sync_api import sync_playwright  # type: ignore
         except ImportError:
-            logger.info("Playwright not installed locally; WhatsAppGroupsCollector runs inside Docker.")
+            logger.info("Playwright not installed locally; WhatsAppGroupsCollector runs inside Docker or via WAHA.")
             return []
 
-        max_msgs = int(cfg.get("max_messages_per_group", 25))
         postings: list[JobPosting] = []
-
         with BROWSER_PROFILE_LOCK:
             self.settings.browser_profile_dir.mkdir(parents=True, exist_ok=True)
             try:
@@ -224,7 +367,6 @@ class WhatsAppGroupsCollector(BaseCollector):
                     page.goto("https://web.whatsapp.com", wait_until="domcontentloaded")
                     page.wait_for_timeout(5000)
 
-                    # Detect if QR code login is needed (session disconnected)
                     if page.locator('canvas[aria-label*="QR"], div[data-ref]').count() > 0:
                         logger.warning("WhatsApp Web session disconnected (QR code visible). Run `vaga-agent whatsapp-login`.")
                         if self.telegram and self.telegram.is_configured:
@@ -235,7 +377,6 @@ class WhatsAppGroupsCollector(BaseCollector):
                         context.close()
                         return []
 
-                    # Wait for sidebar chat list to load
                     page.wait_for_selector("#pane-side, div[role='grid']", timeout=25000)
 
                     for grp in groups:
@@ -263,12 +404,15 @@ class WhatsAppGroupsCollector(BaseCollector):
             except Exception as exc:
                 logger.warning("WhatsAppGroupsCollector failed: %s", exc)
 
-        logger.info("WhatsAppGroupsCollector extracted %d job postings across %d groups", len(postings), len(groups))
+        logger.info("WhatsAppGroupsCollector (Playwright) extracted %d job postings across %d groups", len(postings), len(groups))
         return postings
 
     def _read_group_messages(self, page: Any, group_name: str, max_messages: int) -> list[str]:
-        # Search for the group in WhatsApp Web sidebar search box
-        search_box = page.locator('div[contenteditable="true"][data-tab="3"], div[role="textbox"][aria-label*="Pesquisar"], div[role="textbox"][aria-label*="Search"]')
+        search_box = page.locator(
+            'div[contenteditable="true"][data-tab="3"], '
+            'div[role="textbox"][aria-label*="Pesquisar"], '
+            'div[role="textbox"][aria-label*="Search"]'
+        )
         if search_box.count() == 0:
             raise RuntimeError("WhatsApp Web search box not found")
 
@@ -279,7 +423,6 @@ class WhatsAppGroupsCollector(BaseCollector):
         sb.type(group_name, delay=35)
         page.wait_for_timeout(1400)
 
-        # Click matching chat row by title attribute or visible text
         chat_item = page.locator(f'span[title="{group_name}"]')
         if chat_item.count() == 0:
             chat_item = page.locator(f'#pane-side span[title*="{group_name}"]')
@@ -290,8 +433,10 @@ class WhatsAppGroupsCollector(BaseCollector):
         chat_item.first.click()
         page.wait_for_timeout(1600)
 
-        # Expand any "Ler mais" / "Read more" buttons inside visible messages before reading
-        read_more = page.locator('div#main span[role="button"]:has-text("Ler mais"), div#main span[role="button"]:has-text("Read more")')
+        read_more = page.locator(
+            'div#main span[role="button"]:has-text("Ler mais"), '
+            'div#main span[role="button"]:has-text("Read more")'
+        )
         for idx in range(min(read_more.count(), 15)):
             try:
                 read_more.nth(idx).click()
@@ -299,7 +444,6 @@ class WhatsAppGroupsCollector(BaseCollector):
                 pass
         page.wait_for_timeout(400)
 
-        # Collect text from the last N message bubbles in #main
         bubbles = page.locator('div#main div.message-in, div#main div[data-pre-plain-text]')
         total = bubbles.count()
         start = max(0, total - max_messages)

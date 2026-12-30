@@ -42,7 +42,7 @@ class DailyReporter:
         day_prefix = day_iso or now.strftime("%Y-%m-%d")
         display_date = now.strftime("%d/%m/%Y %H:%M (%Z)")
 
-        rows = self.db.get_daily_summary_jobs(day_prefix)
+        rows = self.db.get_daily_summary_jobs(day_prefix, tz_name=self.settings.timezone)
         for r in rows:
             r["resume_pdf_name"] = Path(r["resume_pdf_path"]).name if r.get("resume_pdf_path") else ""
 

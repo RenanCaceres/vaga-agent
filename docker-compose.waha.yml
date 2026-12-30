@@ -1,0 +1,20 @@
+# Overlay opcional para conectar o Vaga-Agent à rede Docker de um container WAHA já existente
+# (ex.: beautyflow-waha rodando na rede waha_default).
+#
+# Como subir com WAHA conectado:
+#   docker compose -f docker-compose.yml -f docker-compose.waha.yml up -d
+#
+# No .env, configure o nome EXATO da sua sessão (nunca use a sessão de outra pessoa!):
+#   WAHA_BASE_URL=http://beautyflow-waha:3000
+#   WAHA_API_KEY=sua_chave_do_waha
+#   WAHA_SESSION=nome_da_sua_sessao
+
+services:
+  vaga-agent:
+    networks:
+      - default
+      - waha_default
+
+networks:
+  waha_default:
+    external: true

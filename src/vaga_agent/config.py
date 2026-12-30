@@ -76,6 +76,11 @@ class Settings:
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
 
+    # Optional WAHA (reuses an existing WhatsApp HTTP API container in read-only mode)
+    waha_base_url: str = ""
+    waha_api_key: str = ""
+    waha_session: str = "default"
+
     # Browser / noVNC
     browser_headless: bool = True
     browser_profile_dir: Path = field(default_factory=lambda: Path("browser_profile"))
@@ -182,6 +187,9 @@ def load_settings(root_dir: Path | None = None) -> Settings:
         jooble_api_key=os.getenv("JOOBLE_API_KEY", "").strip(),
         telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
         telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", "").strip(),
+        waha_base_url=os.getenv("WAHA_BASE_URL", "").strip().rstrip("/"),
+        waha_api_key=os.getenv("WAHA_API_KEY", "").strip(),
+        waha_session=os.getenv("WAHA_SESSION", "default").strip() or "default",
         browser_headless=_as_bool(os.getenv("BROWSER_HEADLESS"), True),
         browser_profile_dir=_resolve_path("BROWSER_PROFILE_DIR", "browser_profile"),
         novnc_public_url=os.getenv("NOVNC_PUBLIC_URL", "http://localhost:6080/vnc.html").strip(),

@@ -44,12 +44,22 @@ docker compose logs -f
 ```
 Em `DRY_RUN=true`, o agente coleta vagas, gera PDFs em `generated_resumes/` e envia o relatório de teste sem disparar candidaturas reais.
 
-### 4. Login único na Gupy e WhatsApp Web (via noVNC)
-```bash
-docker compose exec -it vaga-agent vaga-agent browser-login --url https://portal.gupy.io
-docker compose exec -it vaga-agent vaga-agent whatsapp-login
-```
-Acesse `http://localhost:6080/vnc.html` (localmente ou via Tailscale / túnel SSH), faça login / escaneie o QR Code e pressione **ENTER** no terminal.
+### 4. Login único na Gupy e WhatsApp (via WAHA existente ou noVNC)
+- **Se você já tem um container WAHA rodando (recomendado — zero RAM extra e zero QR Code novo!):**
+  1. Preencha `WAHA_BASE_URL=http://beautyflow-waha:3000`, `WAHA_API_KEY` e `WAHA_SESSION=default` no `.env`.
+  2. Suba conectado à rede do WAHA com o overlay [docker-compose.waha.yml](./docker-compose.waha.yml):
+     ```bash
+     docker compose -f docker-compose.yml -f docker-compose.waha.yml up -d
+     ```
+  3. Liste os nomes exatos e IDs (`@g.us`) dos seus grupos e coloque em `config/whatsapp_groups.yaml`:
+     ```bash
+     docker compose exec vaga-agent vaga-agent waha-groups
+     ```
+- **Para a Gupy (ou WhatsApp Web sem WAHA):**
+  ```bash
+  docker compose exec -it vaga-agent vaga-agent browser-login --url https://portal.gupy.io
+  ```
+  Acesse `http://localhost:6080/vnc.html` (localmente ou via túnel SSH `ssh -L 6080:127.0.0.1:6080 usuario@servidor`), faça login e pressione **ENTER** no terminal.
 
 ### 5. Ative produção no `.env`
 ```env
