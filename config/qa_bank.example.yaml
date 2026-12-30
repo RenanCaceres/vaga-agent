@@ -94,3 +94,15 @@ faq:
   - key: "autorizacao_trabalho_brasil"
     patterns: ["autorizado a trabalhar", "cidadania brasileira"]
     answer: "Sim, legalmente autorizado(a) a trabalhar no Brasil."
+
+  - key: "parentesco_empresa"
+    patterns:
+      - "parentesco"
+      - "possui parentesco"
+      - "tem parente"
+      - "parentes trabalhando"
+      - "familiar trabalhando"
+      - "grau de parentesco"
+      - "algum funcionário"
+      - "algum colaborador"
+    answer: "Não"
