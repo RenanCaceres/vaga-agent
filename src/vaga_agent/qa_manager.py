@@ -262,7 +262,8 @@ class QAManager:
             val = int(salary_cfg.get("junior_clt_brl", 2000))
             return f"R$ {val:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
-        # 3. Match against config/qa_bank.yaml patterns (prefer specific/multi-word phrases over generic single words)
+        # 3. Match against config/qa_bank.yaml patterns using WHOLE-WORD boundaries
+        # (prevents substring collisions like "curso" matching "recurso", "git" matching "digite", "uf" matching "suficiente"!)
         best_answer: str | None = None
         best_score = 0.0
         for item in self.qa_bank.get("faq", []):
@@ -272,10 +273,10 @@ class QAManager:
                     continue
                 if p_norm == norm:
                     score = 1.0
-                elif p_norm in norm:
+                elif re.search(rf"(?<![a-z0-9]){re.escape(p_norm)}(?![a-z0-9])", norm):
                     word_bonus = 0.06 if " " in p_norm else 0.0
                     score = 0.80 + word_bonus + min(0.13, len(p_norm) / 100.0)
-                elif norm in p_norm and len(norm) >= 5:
+                elif len(norm) >= 5 and re.search(rf"(?<![a-z0-9]){re.escape(norm)}(?![a-z0-9])", p_norm):
                     score = 0.84
                 else:
                     score = SequenceMatcher(None, norm, p_norm).ratio()

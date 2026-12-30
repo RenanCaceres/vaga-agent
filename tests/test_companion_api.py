@@ -156,6 +156,8 @@ def test_companion_backstage_prepare_autofill_and_mark_applied(tmp_path: Path):
                 {"id": "q4", "label": "Se sim, informe o e-mail corporativo da pessoa que te indicou!"},
                 {"id": "q5", "label": "Qual seu grau de relação com a pessoa que te indicou?"},
                 {"id": "q6", "label": "Se sim, informe o nome do colaborador que te indicou"},
+                {"id": "q7", "label": "Você necessita de alguma adaptação ou recurso de acessibilidade para participar do processo seletivo?"},
+                {"id": "q8", "label": "Consentimento - Diversidade e Inclusão (D&I) *"},
             ]
         }
     )
@@ -166,6 +168,9 @@ def test_companion_backstage_prepare_autofill_and_mark_applied(tmp_path: Path):
     assert "q4" not in ans["answers"]
     assert "q5" not in ans["answers"]
     assert "q6" not in ans["answers"]
+    # Whole-word matching: "recurso" must NOT match "curso", and "Consentimento - Diversidade" must NOT return "Bissexual"!
+    assert ans["answers"]["q7"] == "Não"
+    assert ans["answers"]["q8"] == "Sim"
     pdf_bytes = base64.b64decode(prep["resume"]["pdf_base64"])
     assert pdf_bytes.startswith(b"%PDF")
 

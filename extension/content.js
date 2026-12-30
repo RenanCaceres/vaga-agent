@@ -387,36 +387,48 @@
     return false;
   }
 
+  function hasWord(normStr, phrase) {
+    const p = normText(phrase);
+    if (!p) return false;
+    const esc = p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(?:^|[^a-z0-9])${esc}(?:[^a-z0-9]|$)`).test(normStr);
+  }
+
   function matchDirectProfileValue(label, el, profile) {
     const low = normText(`${label} ${el.name || ""} ${el.id || ""} ${el.placeholder || ""}`);
+    const lowLbl = normText(label);
     const type = (el.type || "").toLowerCase();
 
     if (
       low.includes("phonecountry") ||
-      low.includes("buscar") ||
-      low.includes("pesquisar") ||
-      low.includes("search") ||
-      isThirdPartyOrConditionalField(normText(label)) ||
+      hasWord(low, "buscar") ||
+      hasWord(low, "pesquisar") ||
+      hasWord(low, "search") ||
+      hasWord(lowLbl, "consentimento") ||
+      isThirdPartyOrConditionalField(lowLbl) ||
       isThirdPartyOrConditionalField(low)
     ) {
       return null;
     }
-    if (low.includes("cpf")) {
+    if (hasWord(lowLbl, "acessibilidade") || hasWord(lowLbl, "adaptacao")) {
+      return "Não";
+    }
+    if (hasWord(low, "cpf")) {
       return profile.cpf ? formatCpf(profile.cpf, `${label} ${el.placeholder || ""}`) : null;
     }
-    if (low.includes("linkedin")) {
+    if (hasWord(low, "linkedin") || low.includes("linkedinusername")) {
       return profile.linkedin || null;
     }
-    if (low.includes("github") || low.includes("repositorio")) {
+    if (hasWord(low, "github") || hasWord(low, "repositorio")) {
       return profile.github || null;
     }
-    if (low.includes("portfolio") || low.includes("website") || low.includes("site pessoal")) {
+    if (hasWord(low, "portfolio") || hasWord(low, "website") || low.includes("site pessoal")) {
       return profile.portfolio || null;
     }
-    if (type === "email" || low.includes("email") || low.includes("e-mail")) {
+    if (type === "email" || hasWord(low, "email") || hasWord(low, "e mail")) {
       return profile.email || null;
     }
-    if (type === "tel" || low.includes("celular") || low.includes("telefone") || low.includes("whatsapp") || low.includes("phone")) {
+    if (type === "tel" || hasWord(low, "celular") || hasWord(low, "telefone") || hasWord(low, "whatsapp") || hasWord(low, "phone")) {
       const curVal = (el.value || "").trim();
       if (curVal.startsWith("+55")) {
         return `+55 ${profile.phone_local || profile.phone.replace(/^\+?55\s*/, "")}`;
@@ -426,7 +438,7 @@
       }
       return profile.phone || null;
     }
-    if (low.includes("nome de preferencia") || low.includes("preferred name") || low.includes("preferred_name") || low.includes("nome social") || low.includes("apelido")) {
+    if (low.includes("nome de preferencia") || low.includes("preferred name") || low.includes("preferred_name") || low.includes("nome social") || hasWord(low, "apelido")) {
       // Leave optional Preferred/Social Name blank!
       return null;
     }
@@ -435,54 +447,54 @@
     const firstName = profile.first_name || parts[0] || "";
     const lastName = profile.last_name || (parts.length > 1 ? parts.slice(1).join(" ") : "");
 
-    if (low.includes("sobrenome") || low.includes("last name") || low.includes("last_name") || low.includes("lastname") || low.includes("surname") || low.includes("family name")) {
+    if (hasWord(low, "sobrenome") || low.includes("last name") || low.includes("last_name") || hasWord(low, "lastname") || hasWord(low, "surname") || low.includes("family name")) {
       return lastName || null;
     }
-    if (low.includes("primeiro nome") || low.includes("first name") || low.includes("first_name") || low.includes("firstname") || low.includes("given name")) {
+    if (low.includes("primeiro nome") || low.includes("first name") || low.includes("first_name") || hasWord(low, "firstname") || low.includes("given name")) {
       return firstName || null;
     }
-    if (low.includes("nome completo") || low.includes("full name") || low.includes("fullname")) {
+    if (low.includes("nome completo") || low.includes("full name") || hasWord(low, "fullname")) {
       return fullName || null;
     }
-    if (low.includes("nome") || low === "name") {
+    if (hasWord(low, "nome") || low === "name") {
       // If this form ALSO has a separate Sobrenome / Last Name field (e.g. Greenhouse, Workday, Lever),
       // put ONLY first name here; otherwise put full name (e.g. InHire)!
       const hasLastNameSibling = Array.from(document.querySelectorAll('input[type="text"], input:not([type])')).some(
         (other) => {
           if (other === el || !isVisible(other)) return false;
           const ol = normText(`${resolveFieldLabel(other)} ${other.name || ""} ${other.id || ""}`);
-          return ol.includes("sobrenome") || ol.includes("last name") || ol.includes("last_name") || ol.includes("lastname");
+          return hasWord(ol, "sobrenome") || ol.includes("last name") || ol.includes("last_name") || hasWord(ol, "lastname");
         }
       );
       return (hasLastNameSibling ? firstName : fullName) || null;
     }
-    if (low.includes("pretensao") || low.includes("bolsa") || low.includes("salario") || low.includes("salary")) {
+    if (hasWord(low, "pretensao") || hasWord(low, "bolsa") || hasWord(low, "salario") || low.includes("salary")) {
       return profile.salary_brl || null;
     }
-    if (low.includes("cidade") || low.includes("district") || low.includes("municipio") || low.includes("city")) {
+    if (hasWord(low, "cidade") || hasWord(low, "district") || hasWord(low, "municipio") || hasWord(low, "city")) {
       return profile.city || null;
     }
-    if (low.includes("pais") || low.includes("country")) {
+    if (hasWord(low, "pais") || hasWord(low, "country")) {
       return profile.country || "Brasil";
     }
-    if (low.includes("estado") || low === "uf" || low.includes("state")) {
+    if (hasWord(low, "estado") || hasWord(low, "uf") || hasWord(low, "state")) {
       return profile.state || null;
     }
-    if (low.includes("certificac")) {
+    if (hasWord(low, "certificacao") || hasWord(low, "certificacoes")) {
       return profile.certifications || null;
     }
-    if (low.includes("sobre voce") || low.includes("resumo") || low.includes("apresentacao")) {
+    if (low.includes("sobre voce") || low.includes("resumo profissional") || low.includes("apresentacao pessoal")) {
       return profile.about || null;
     }
-    if (low.includes("curso") || low.includes("graduacao") || low.includes("faculdade") || low.includes("universidade")) {
+    if (hasWord(lowLbl, "curso") || hasWord(lowLbl, "graduacao") || hasWord(lowLbl, "faculdade") || hasWord(lowLbl, "universidade")) {
       return profile.course || null;
     }
-    if (low.includes("formatura") || low.includes("conclusao")) {
+    if (hasWord(lowLbl, "formatura") || lowLbl.includes("conclusao do curso") || lowLbl.includes("data de conclusao")) {
       return profile.graduation_date
         ? formatDateValue(profile.graduation_date, `${label} ${el.placeholder || ""}`, type)
         : null;
     }
-    if (low.includes("periodo") || low.includes("semestre")) {
+    if (hasWord(lowLbl, "periodo atual") || hasWord(lowLbl, "semestre atual") || hasWord(lowLbl, "qual periodo")) {
       return profile.period || null;
     }
     return null;
@@ -664,6 +676,15 @@
     );
     inputs.forEach((el, idx) => {
       if (!isVisible(el) || el.disabled || el.readOnly) return;
+      // NEVER type arbitrary free text into a React-Select / ARIA combobox input — let fillCascadingDropdowns pick from REAL options!
+      const elRole = (el.getAttribute("role") || "").toLowerCase();
+      if (
+        elRole === "combobox" ||
+        el.getAttribute("aria-autocomplete") === "list" ||
+        el.closest(".react-dropdown-select, .select__control")
+      ) {
+        return;
+      }
       const curVal = (el.value || "").trim();
       const isBareTel = (el.type || "").toLowerCase() === "tel" && /^\+?\d{1,3}$/.test(curVal);
       if (curVal && !isBareTel) return;

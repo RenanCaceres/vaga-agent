@@ -91,8 +91,23 @@ faq:
     patterns: ["pcd", "pessoa com deficiência", "possui alguma deficiência"]
     answer: "Não"
 
+  - key: "acessibilidade_adaptacao"
+    patterns:
+      - "adaptação de acessibilidade"
+      - "recurso de acessibilidade"
+      - "precisa de alguma adaptação"
+      - "necessita de alguma adaptação"
+    answer: "Não"
+
+  - key: "consentimento_diversidade"
+    patterns:
+      - "consentimento diversidade"
+      - "consentimento - diversidade"
+      - "consentimento para coleta"
+    answer: "Sim"
+
   - key: "diversidade_orientacao"
-    patterns: ["orientação sexual", "lgbt", "lgbtqia", "diversidade"]
+    patterns: ["orientação sexual", "qual sua orientação sexual", "lgbt", "lgbtqia", "comunidade lgbt"]
     answer: "Prefiro não informar"
 
   - key: "autorizacao_trabalho_brasil"
