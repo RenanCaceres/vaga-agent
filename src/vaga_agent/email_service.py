@@ -6,6 +6,7 @@ import logging
 import re
 import smtplib
 import unicodedata
+from datetime import datetime, timedelta, timezone
 from email.header import decode_header
 from email.message import EmailMessage
 from pathlib import Path
@@ -277,18 +278,22 @@ class EmailService:
             logger.warning("IMAP poll_qa_replies failed: %s", exc)
         return resolved
 
-    def fetch_job_alert_emails(self, db: Database, max_emails: int = 15) -> list[dict[str, str]]:
-        """Fetches recent official LinkedIn / Job Board alert emails from IMAP."""
+    def fetch_job_alert_emails(self, db: Database, max_emails: int = 15, since_days: int = 3) -> list[dict[str, str]]:
+        """Fetches recent official LinkedIn / Job Board alert emails from IMAP (last `since_days` days only)."""
         if not self.is_configured:
             return []
         collected: list[dict[str, str]] = []
         senders = ["jobalerts-noreply@linkedin.com", "jobs-listings@linkedin.com", "programathor.com.br", "indeed.com", "glassdoor.com"]
+        # RFC-3501 IMAP SINCE date format requires English 3-letter month regardless of OS locale
+        months_en = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+        cutoff = datetime.now(timezone.utc) - timedelta(days=max(1, since_days))
+        since_str = f"{cutoff.day:02d}-{months_en[cutoff.month - 1]}-{cutoff.year}"
         try:
             with imaplib.IMAP4_SSL(self.settings.imap_host, self.settings.imap_port) as imap:
                 imap.login(self.settings.email_address, self.settings.email_app_password)
                 imap.select("INBOX")
                 for sender_filter in senders:
-                    st, data = imap.search(None, f'(FROM "{sender_filter}")')
+                    st, data = imap.search(None, f'(SINCE "{since_str}" FROM "{sender_filter}")')
                     if st != "OK" or not data or not data[0]:
                         continue
                     for num in data[0].split()[-max_emails:]:

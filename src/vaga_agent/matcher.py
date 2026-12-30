@@ -90,12 +90,20 @@ DISTANT_BR_CITY_URL_PATTERN = re.compile(
 CLOSED_JOB_PAGE_SIGNALS = (
     "vaga encerrada",
     "inscrições encerradas",
+    "inscrições fechadas",
     "esta vaga não está mais disponível",
     "esta vaga foi encerrada",
+    "essa vaga expirou",
+    "esta vaga expirou",
+    "vaga expirou",
     "vaga expirada",
+    "não está aceitando inscrições",
+    "não aceita mais candidaturas",
     "vaga não encontrada",
     "página não encontrada",
     "esta oportunidade foi encerrada",
+    "no longer accepting applications",
+    "this job has expired",
 )
 
 BRAZIL_SIGNAL_PATTERN = re.compile(

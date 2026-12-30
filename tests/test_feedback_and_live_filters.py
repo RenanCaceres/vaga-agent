@@ -68,6 +68,14 @@ def test_infojobs_rj_presencial_rejected_by_url_and_live_page_revalidation(tmp_p
     local_st, _ = matcher.check_live_page_disqualification(local_text, "https://empresa.gupy.io/jobs/1", "Estágio Back-end")
     assert local_st is None
 
+    # 4. Expired Indeed banner ("Essa vaga expirou no Indeed") -> rejected automatically when page loads without CAPTCHA
+    exp_st, _ = matcher.check_live_page_disqualification(
+        "Essa vaga expirou no Indeed\nPossíveis motivos: a empresa não está aceitando inscrições",
+        "https://br.indeed.com/viewjob?jk=9bb618e1b4af1065",
+        "Desenvolvedor Fullstack Backend",
+    )
+    assert exp_st == JobStatus.REJECTED
+
 
 def test_telegram_human_buttons_ok_enters_report_and_fail_triggers_self_improvement(tmp_path: Path):
     s = _make_settings(tmp_path)
