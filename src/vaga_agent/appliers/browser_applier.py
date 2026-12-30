@@ -321,9 +321,10 @@ class BrowserApplier:
         """Waits for Gupy's heavy React/Next.js SPA to finish hydrating past the initial blue spinner."""
         try:
             page.wait_for_selector(
-                'h1, form, input[type="email"], input[type="text"], '
+                'h1, h2, form, input[type="email"], input[type="text"], '
                 'button:has-text("Candidatar-se"), a:has-text("Candidatar-se"), '
-                'button:has-text("Enviar candidatura"), button:has-text("Continuar")',
+                'button:has-text("Responder agora"), button:has-text("Enviar candidatura"), '
+                'button:has-text("Continuar")',
                 timeout=timeout_ms,
             )
         except Exception:
@@ -409,8 +410,8 @@ class BrowserApplier:
             self._wait_for_gupy_hydration(page, timeout_ms=20000)
             self._dismiss_cookie_banner(page)
 
-        # Step 2: Walk through registration steps (Cadastro / Currículo / Perguntas adicionais), max 5 steps
-        for step_num in range(1, 6):
+        # Step 2: Walk through registration steps (Interstitial "Responder agora" / Perguntas criadas pela empresa / Currículo / Finalizar), max 10 steps
+        for step_num in range(1, 11):
             body_text = page.inner_text("body") if page.locator("body").count() else ""
             body_html = page.content()
 
@@ -446,12 +447,14 @@ class BrowserApplier:
             if missing:
                 return self._pause_for_unknown_question(job_row, apply_url, missing[0])
 
-            # Check for finalization vs next-step button (never click login button or disabled submit!)
+            # Check for finalization vs next-step button (including Gupy's "Responder agora" interstitial!)
             final_btn = page.locator(
+                'button:has-text("Responder agora"), a:has-text("Responder agora"), '
                 'button:has-text("Finalizar candidatura"), button:has-text("Enviar candidatura"), '
+                'button:has-text("Enviar respostas"), button:has-text("Confirmar e enviar"), '
                 'button:has-text("Concluir cadastro"), button:has-text("Salvar e continuar"), '
                 'button:has-text("Salvar e avançar"), button:has-text("Próxima etapa"), '
-                'button:has-text("Avançar"), button:has-text("Continuar"), '
+                'button:has-text("Próxima"), button:has-text("Avançar"), button:has-text("Continuar"), '
                 'button:has-text("Candidatar-se"), button[type="submit"]:not(#button-signin)'
             )
             if final_btn.count() == 0 or not final_btn.first.is_visible() or final_btn.first.is_disabled():
