@@ -191,6 +191,19 @@ def main() -> None:
                 elif ans in ("r", "retry"):
                     db.update_job_status(job_id, JobStatus.READY_TO_APPLY, notes="Recolocada na fila após validação manual no noVNC.")
                     print(f"🔁 Vaga #{job_id} recolocada na fila da IA.")
+            elif args.command == "browser-login" and "gupy.io" in target_url.lower():
+                with db._connect() as conn:
+                    cur = conn.execute(
+                        "UPDATE jobs SET status = ?, notes = ? "
+                        "WHERE status = ? AND lower(apply_url) LIKE '%.gupy.io%'",
+                        (
+                            JobStatus.READY_TO_APPLY.value,
+                            "Recolocada na fila automaticamente após login na Gupy.",
+                            JobStatus.WAITING_HUMAN.value,
+                        ),
+                    )
+                    if cur.rowcount:
+                        print(f"🔁 {cur.rowcount} vagas da Gupy recolocadas na fila automaticamente!")
         finally:
             set_manual_control(settings.data_dir, False)
             print("▶️ Sessão salva e automação da IA LIBERADA novamente!")

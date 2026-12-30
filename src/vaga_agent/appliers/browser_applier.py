@@ -42,10 +42,20 @@ LOGIN_WALL_SIGNALS = (
     "faça login para continuar",
     "sign in to apply",
     "entre na sua conta",
+    "entrar com sua conta",
     "digite sua senha",
     "autenticação em dois fatores",
     "two-factor authentication",
     "acesse sua conta gupy",
+    "entrar sem senha",
+    "esqueceu a senha?",
+)
+
+LOGIN_WALL_URL_FRAGMENTS = (
+    "/candidates/signin",
+    "login.gupy.io",
+    "/login?",
+    "/signin?",
 )
 
 # Active test screens (e.g., Gupy unlocked tests AFTER registration):
@@ -71,15 +81,21 @@ GUPY_SUCCESS_SIGNALS = (
 )
 
 
-def detect_human_gate(page_text: str, page_html: str) -> str | None:
+def detect_human_gate(page_text: str, page_html: str, page_url: str = "") -> str | None:
     low_html = (page_html or "").lower()
     low_text = (page_text or "").lower()
+    low_url = (page_url or "").lower()
     for sig in CAPTCHA_TEXT_SIGNALS:
         if sig in low_text:
             return f"Detectado CAPTCHA / desafio anti-bot ({sig}). Pausado sem burlar."
     for sig in CAPTCHA_HTML_WIDGET_SIGNALS:
         if sig in low_html:
             return f"Detectado CAPTCHA / desafio anti-bot ({sig}). Pausado sem burlar."
+    for frag in LOGIN_WALL_URL_FRAGMENTS:
+        if frag in low_url:
+            return f"Portal exige login/sessão Gupy ativa ({frag}). Rode `browser-login --url https://softexpert.gupy.io/candidates/signin` no noVNC."
+    if 'id="button-signin"' in low_html:
+        return "Portal Gupy pediu login na conta de candidato. Autentique no noVNC."
     for sig in LOGIN_WALL_SIGNALS:
         if sig in low_text:
             return f"Portal exige login/2FA manual ({sig}). Abra o noVNC para autenticar sua sessão."
@@ -343,7 +359,7 @@ class BrowserApplier:
             self.db.update_job_status(job_id, JobStatus.REJECTED, notes="Vaga encerrada/indisponível na Gupy.")
             return JobStatus.REJECTED
 
-        gate = detect_human_gate(page_text, page_html)
+        gate = detect_human_gate(page_text, page_html, page.url or apply_url)
         if gate:
             return self._pause_for_human(page, job_row, apply_url, gate, pdf_path_str)
 
@@ -372,7 +388,7 @@ class BrowserApplier:
             body_text = page.inner_text("body") if page.locator("body").count() else ""
             body_html = page.content()
 
-            gate = detect_human_gate(body_text, body_html)
+            gate = detect_human_gate(body_text, body_html, page.url or apply_url)
             if gate:
                 return self._pause_for_human(page, job_row, apply_url, gate, pdf_path_str)
 
@@ -404,15 +420,15 @@ class BrowserApplier:
             if missing:
                 return self._pause_for_unknown_question(job_row, apply_url, missing[0])
 
-            # Check for finalization vs next-step button
+            # Check for finalization vs next-step button (never click login button or disabled submit!)
             final_btn = page.locator(
                 'button:has-text("Finalizar candidatura"), button:has-text("Enviar candidatura"), '
                 'button:has-text("Concluir cadastro"), button:has-text("Salvar e continuar"), '
                 'button:has-text("Salvar e avançar"), button:has-text("Próxima etapa"), '
                 'button:has-text("Avançar"), button:has-text("Continuar"), '
-                'button:has-text("Candidatar-se"), button[type="submit"]'
+                'button:has-text("Candidatar-se"), button[type="submit"]:not(#button-signin)'
             )
-            if final_btn.count() == 0 or not final_btn.first.is_visible():
+            if final_btn.count() == 0 or not final_btn.first.is_visible() or final_btn.first.is_disabled():
                 break
 
             btn_label = (final_btn.first.inner_text() or "").strip()
@@ -513,7 +529,7 @@ class BrowserApplier:
         page_html = page.content()
         page_text = page.inner_text("body") if page.locator("body").count() else ""
 
-        gate_reason = detect_human_gate(page_text, page_html)
+        gate_reason = detect_human_gate(page_text, page_html, page.url or apply_url)
         if gate_reason:
             return self._pause_for_human(page, job_row, apply_url, gate_reason, pdf_path_str)
 
@@ -542,7 +558,7 @@ class BrowserApplier:
                 # Re-check gate/login wall after clicking Apply CTA (e.g., InfoJobs login screen!)
                 after_cta_text = page.inner_text("body") if page.locator("body").count() else ""
                 after_cta_html = page.content()
-                gate_cta = detect_human_gate(after_cta_text, after_cta_html)
+                gate_cta = detect_human_gate(after_cta_text, after_cta_html, page.url or apply_url)
                 if gate_cta:
                     return self._pause_for_human(page, job_row, page.url or apply_url, gate_cta, pdf_path_str)
                 if any(sig in after_cta_text.lower() for sig in GUPY_SUCCESS_SIGNALS):
@@ -559,7 +575,7 @@ class BrowserApplier:
         if missing:
             return self._pause_for_unknown_question(job_row, page.url or apply_url, missing[0])
 
-        gate_after = detect_human_gate(page.inner_text("body"), page.content())
+        gate_after = detect_human_gate(page.inner_text("body"), page.content(), page.url or apply_url)
         if gate_after:
             return self._pause_for_human(page, job_row, page.url or apply_url, gate_after, pdf_path_str)
 
