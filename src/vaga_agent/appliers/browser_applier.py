@@ -6,7 +6,13 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
-from ..browser_lock import BROWSER_PROFILE_LOCK, clear_stale_chromium_locks, is_manual_control_active
+from ..browser_lock import (
+    BROWSER_PROFILE_LOCK,
+    clear_stale_chromium_locks,
+    is_manual_control_active,
+    restore_browser_session_state,
+    save_browser_session_state,
+)
 from ..config import Settings
 from ..database import Database
 from ..email_service import EmailService
@@ -248,6 +254,8 @@ class BrowserApplier:
                         viewport={"width": 1366, "height": 860},
                         locale="pt-BR",
                     )
+                    # Restore session-only cookies (expires=-1) saved during `browser-login`!
+                    restore_browser_session_state(context, self.settings.data_dir)
                     page = context.new_page()
                     page.set_default_timeout(30000)
                     nav_resp = page.goto(apply_url, wait_until="domcontentloaded", timeout=35000)
@@ -296,6 +304,11 @@ class BrowserApplier:
                     else:
                         status = self._run_generic_form(page, job_row, apply_url, pdf_path_str, contract, work_mode)
 
+                    # Persist any refreshed rolling session cookies before closing Chromium
+                    try:
+                        save_browser_session_state(context, self.settings.data_dir)
+                    except Exception:
+                        pass
                     context.close()
                     return status
 

@@ -161,7 +161,12 @@ def main() -> None:
         try:
             # Wait briefly if the 24/7 daemon was finishing a Chromium step on the same profile;
             # automatically clean stale SingletonLock left by a previous container recreate if no chrome is alive!
-            from .browser_lock import clear_stale_chromium_locks, has_live_chromium_process
+            from .browser_lock import (
+                clear_stale_chromium_locks,
+                has_live_chromium_process,
+                restore_browser_session_state,
+                save_browser_session_state,
+            )
 
             for _ in range(25):
                 if not has_live_chromium_process():
@@ -179,10 +184,19 @@ def main() -> None:
                     viewport={"width": 1366, "height": 860},
                     locale="pt-BR",
                 )
+                restore_browser_session_state(ctx, settings.data_dir)
                 page = ctx.new_page()
                 if target_url:
                     page.goto(target_url, wait_until="domcontentloaded")
                 input("Pressione ENTER aqui quando terminar no noVNC (a IA voltará a rodar depois)...")
+                # CRITICAL: export ALL cookies (including session-only expires=-1 cookies!) BEFORE ctx.close() wipes them!
+                total_saved = save_browser_session_state(ctx, settings.data_dir)
+                gupy_cookie_names = [
+                    f"{c.get('domain')}:{c.get('name')}"
+                    for c in ctx.cookies()
+                    if "gupy" in str(c.get("domain", "")).lower()
+                ]
+                print(f"🍪 Sessão capturada: {total_saved} cookies salvos ({len(gupy_cookie_names)} da Gupy: {gupy_cookie_names[:8]})")
                 ctx.close()
 
             if job_id is not None:
