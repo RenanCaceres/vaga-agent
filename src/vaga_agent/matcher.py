@@ -34,7 +34,7 @@ SENIOR_PATTERN = re.compile(
     re.IGNORECASE,
 )
 INTERN_PATTERN = re.compile(r"\b(est[aá]gio|estagi[aá]ri[oa]|intern|internship)\b", re.IGNORECASE)
-JUNIOR_PATTERN = re.compile(r"\b(j[uú]nior|jr\.?|entry[\s\-]level|trainee|iniciante)\b", re.IGNORECASE)
+JUNIOR_PATTERN = re.compile(r"\b(j[uú]nior|jr\.?|entry[\s\-]level|trainee|iniciante|assistente)\b", re.IGNORECASE)
 PJ_PATTERN = re.compile(r"\b(pj|pessoa\s+jur[ií]dica|mei|contrata[cç][aã]o\s+pj|regime\s+pj)\b", re.IGNORECASE)
 CLT_PATTERN = re.compile(r"\b(clt|carteira\s+assinada|efetivo)\b", re.IGNORECASE)
 

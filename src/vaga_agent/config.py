@@ -84,6 +84,11 @@ class Settings:
     waha_api_key: str = ""
     waha_session: str = "default"
 
+    # Optional Browser Extension Companion API (Opera GX / Chrome Manifest V3)
+    extension_api_enabled: bool = True
+    extension_api_port: int = 8765
+    extension_api_key: str = ""
+
     # Browser / noVNC
     browser_headless: bool = True
     browser_profile_dir: Path = field(default_factory=lambda: Path("browser_profile"))
@@ -197,6 +202,9 @@ def load_settings(root_dir: Path | None = None) -> Settings:
         waha_base_url=os.getenv("WAHA_BASE_URL", "").strip().rstrip("/"),
         waha_api_key=os.getenv("WAHA_API_KEY", "").strip(),
         waha_session=os.getenv("WAHA_SESSION", "default").strip() or "default",
+        extension_api_enabled=_as_bool(os.getenv("EXTENSION_API_ENABLED"), True),
+        extension_api_port=_as_int(os.getenv("EXTENSION_API_PORT"), 8765),
+        extension_api_key=os.getenv("EXTENSION_API_KEY", "").strip(),
         browser_headless=_as_bool(os.getenv("BROWSER_HEADLESS"), True),
         browser_profile_dir=_resolve_path("BROWSER_PROFILE_DIR", "browser_profile"),
         novnc_public_url=os.getenv("NOVNC_PUBLIC_URL", "http://localhost:6080/vnc.html").strip(),

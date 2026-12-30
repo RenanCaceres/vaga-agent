@@ -1,0 +1,77 @@
+{
+  "manifest_version": 3,
+  "name": "Vaga-Agent Copilot",
+  "version": "1.0.0",
+  "description": "Analisa elegibilidade de vagas, gera e anexa seu currículo PDF sob medida, preenche formulários no seu navegador e envia vagas da Gupy/e-mail para o agente em 2º plano.",
+  "permissions": [
+    "storage",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "http://192.168.*/*",
+    "http://10.*/*",
+    "https://*.inhire.app/*",
+    "https://*.gupy.io/*",
+    "https://*.linkedin.com/*",
+    "https://*.greenhouse.io/*",
+    "https://*.lever.co/*",
+    "https://*.ashbyhq.com/*",
+    "https://*.solides.com.br/*",
+    "https://*.quickin.io/*",
+    "https://*.coodesh.com/*",
+    "https://*.infojobs.com.br/*",
+    "https://*.catho.com.br/*",
+    "https://*.vagas.com.br/*",
+    "https://*.trilhadev.com.br/*",
+    "https://*.remotar.com.br/*",
+    "https://*.programathor.com.br/*",
+    "https://*.geekhunter.com.br/*",
+    "https://*.workdayjobs.com/*",
+    "https://*.pandape.infojobs.com.br/*"
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Vaga-Agent Copilot"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.inhire.app/*",
+        "https://*.gupy.io/*",
+        "https://*.linkedin.com/*",
+        "https://*.greenhouse.io/*",
+        "https://*.lever.co/*",
+        "https://*.ashbyhq.com/*",
+        "https://*.solides.com.br/*",
+        "https://*.quickin.io/*",
+        "https://*.coodesh.com/*",
+        "https://*.infojobs.com.br/*",
+        "https://*.catho.com.br/*",
+        "https://*.vagas.com.br/*",
+        "https://*.trilhadev.com.br/*",
+        "https://*.remotar.com.br/*",
+        "https://*.programathor.com.br/*",
+        "https://*.geekhunter.com.br/*",
+        "https://*.workdayjobs.com/*",
+        "https://*.pandape.infojobs.com.br/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "css": [
+        "styles.css"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

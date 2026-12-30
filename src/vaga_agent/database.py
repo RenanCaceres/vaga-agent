@@ -263,6 +263,25 @@ class Database:
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
             return dict(row) if row else None
 
+    def find_job_by_url(self, url: str) -> dict[str, Any] | None:
+        """Finds an existing job by exact URL or canonical base URL (ignoring query tracking params)."""
+        clean = (url or "").strip().lower()
+        if not clean:
+            return None
+        base = clean.split("?", 1)[0].rstrip("/")
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM jobs
+                WHERE lower(url) = ? OR lower(apply_url) = ?
+                   OR lower(url) LIKE ? OR lower(apply_url) LIKE ?
+                ORDER BY CASE WHEN status IN ('APLICADA_PORTAL','APLICADA_EMAIL') THEN 0 ELSE 1 END, id DESC
+                LIMIT 1
+                """,
+                (clean, clean, base + "%", base + "%"),
+            ).fetchone()
+            return dict(row) if row else None
+
     def list_jobs_by_status(self, statuses: list[JobStatus], limit: int = 50) -> list[dict[str, Any]]:
         placeholders = ",".join("?" for _ in statuses)
         with self._connect() as conn:

@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <title>Vaga-Agent Copilot</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      width: 330px;
+      background: #0f111a;
+      color: #f3f4f6;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 13px;
+    }
+    .top {
+      background: linear-gradient(135deg, #1b1530, #131726);
+      padding: 14px 16px;
+      border-bottom: 1px solid #262b3d;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .top h1 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .badge {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-weight: 600;
+      background: #23283b;
+      color: #9ca3af;
+    }
+    .badge.ok { background: rgba(16,185,129,0.2); color: #6ee7b7; }
+    .badge.err { background: rgba(239,68,68,0.2); color: #fca5a5; }
+    .section {
+      padding: 13px 16px;
+      border-bottom: 1px solid #1e2230;
+    }
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+    .toggle-row:last-child { margin-bottom: 0; }
+    .toggle-label { font-weight: 600; color: #e5e7eb; }
+    .toggle-sub { font-size: 11px; color: #9ca3af; margin-top: 2px; }
+    input[type="checkbox"] {
+      width: 18px;
+      height: 18px;
+      accent-color: #8b5cf6;
+      cursor: pointer;
+    }
+    label.field-lbl {
+      display: block;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: #cbd5e1;
+      margin-bottom: 4px;
+      margin-top: 8px;
+    }
+    label.field-lbl:first-child { margin-top: 0; }
+    input[type="text"], input[type="password"] {
+      width: 100%;
+      padding: 7px 10px;
+      border-radius: 8px;
+      border: 1px solid #2d3348;
+      background: #171a26;
+      color: #f8fafc;
+      font-size: 12.5px;
+      outline: none;
+    }
+    input[type="text"]:focus, input[type="password"]:focus {
+      border-color: #8b5cf6;
+    }
+    .row-btns {
+      display: flex;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    button {
+      flex: 1;
+      border: none;
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      color: #fff;
+      background: #7c3aed;
+    }
+    button.secondary { background: #23283b; color: #e5e7eb; }
+    button.green { background: #059669; }
+    button:hover { filter: brightness(1.08); }
+    #statusMsg {
+      margin-top: 8px;
+      font-size: 11.5px;
+      color: #9ca3af;
+      min-height: 16px;
+    }
+  </style>
+</head>
+<body>
+  <div class="top">
+    <h1>🤖 Vaga-Agent</h1>
+    <span id="connBadge" class="badge">Desconectado</span>
+  </div>
+
+  <div class="section">
+    <div class="toggle-row">
+      <div>
+        <div class="toggle-label">Ativar Vaga-Agent</div>
+        <div class="toggle-sub">Analisa vagas automaticamente ao abrir</div>
+      </div>
+      <input type="checkbox" id="chkEnabled" />
+    </div>
+    <div class="toggle-row">
+      <div>
+        <div class="toggle-label">Preencher portais automaticamente</div>
+        <div class="toggle-sub">Preenche dados + anexa CV PDF (InHire, etc.)</div>
+      </div>
+      <input type="checkbox" id="chkAutoFill" />
+    </div>
+    <div class="toggle-row">
+      <div>
+        <div class="toggle-label">Enviar Gupy / E-mail em 2º plano</div>
+        <div class="toggle-sub">Captura vagas elegíveis do LinkedIn / Gupy</div>
+      </div>
+      <input type="checkbox" id="chkAutoBackstage" />
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="row-btns" style="margin-top: 0;">
+      <button id="btnRunTab" class="green">⚡ Analisar / Preencher aba</button>
+    </div>
+    <div class="row-btns">
+      <button id="btnStepFill" class="secondary">🔁 Preencher etapa atual</button>
+    </div>
+  </div>
+
+  <div class="section">
+    <label class="field-lbl" for="inpServer">Servidor Vaga-Agent (URL)</label>
+    <input type="text" id="inpServer" placeholder="http://192.168.1.8:8765" />
+
+    <label class="field-lbl" for="inpKey">Chave da Extensão (EXTENSION_API_KEY)</label>
+    <input type="password" id="inpKey" placeholder="Cole sua EXTENSION_API_KEY do .env" />
+
+    <div class="row-btns">
+      <button id="btnSave">💾 Salvar</button>
+      <button id="btnTest" class="secondary">🔌 Testar</button>
+    </div>
+    <div id="statusMsg"></div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

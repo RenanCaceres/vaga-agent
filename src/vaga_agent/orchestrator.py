@@ -62,6 +62,7 @@ class VagaOrchestrator:
         self.search_client = SearchClient(settings)
         self._apply_lock = threading.Lock()
         self._tg_thread_started = False
+        self._companion_server: Any | None = None
 
         self.collectors = [
             WhatsAppGroupsCollector(settings, self.llm, self.telegram),
@@ -166,6 +167,20 @@ class VagaOrchestrator:
             t = threading.Thread(target=self._telegram_long_poll_worker, name="telegram-long-poll", daemon=True)
             t.start()
 
+    def start_companion_api(self) -> None:
+        if self.settings.extension_api_enabled and self._companion_server is None:
+            from .companion_api import start_companion_api_server
+
+            try:
+                self._companion_server = start_companion_api_server(
+                    self,
+                    host="0.0.0.0",
+                    port=self.settings.extension_api_port,
+                    api_key=self.settings.extension_api_key,
+                )
+            except Exception as exc:
+                logger.warning("Could not start Browser Extension Companion API: %s", exc)
+
     def poll_telegram_replies(self) -> list[dict[str, Any]]:
         if not self.telegram.is_configured:
             return []
@@ -209,8 +224,9 @@ class VagaOrchestrator:
             self.settings.daily_report_hour,
             self.settings.daily_report_minute,
         )
-        # Start real-time Telegram listener FIRST so inline buttons NEVER freeze during run_once()!
+        # Start real-time Telegram listener & Browser Extension Companion API FIRST so neither freezes during run_once()!
         self.start_telegram_listener()
+        self.start_companion_api()
 
         # Run an initial pass on startup
         self.run_once()
