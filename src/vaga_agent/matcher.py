@@ -49,9 +49,9 @@ FOREIGN_LOCATION_PATTERN = re.compile(
     r"netherlands|amsterdam|india|bengaluru|bangalore|hyderabad|mumbai|delhi|pune|noida|gurgaon|"
     r"gurugram|chennai|kolkata|ahmedabad|jaipur|pakistan|nigeria|lagos|kenya|philippines|manila|"
     r"australia|sydney|melbourne|singapore|dubai|emea|apac|eu[\s\-]only|immediatejoiner|"
-    r"immediate\s+joiner|lpa|ctc|\(usd\)|in\s+usd|vaga\s+internacional|empresa\s+(?:americana|estrangeira|dos\s+eua)|"
+    r"immediate\s+joiner|lpa|ctc|in\s+usd|vaga\s+internacional|empresa\s+(?:americana|estrangeira|dos\s+eua)|"
     r"us\s+citizens?\s+only|authorized\s+to\s+work\s+in\s+the\s+(?:us|u\.s\.|uk|canada))\b|"
-    r"\busd\s*\d|\busd\b.*\/m[eê]s|@[a-z0-9.\-]+\.in\b)",
+    r"\busd\b|\bd[oó]lar(?:es)?\b|us\$\s*\d|\beuros?\b|@[a-z0-9.\-]+\.in\b)",
     re.IGNORECASE,
 )
 

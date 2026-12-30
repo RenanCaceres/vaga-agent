@@ -132,6 +132,20 @@ def test_infojobs_rj_presencial_rejected_by_url_and_live_page_revalidation(tmp_p
     _, st_alocado = matcher.evaluate(coodesh_alocado)
     assert st_alocado == JobStatus.REJECTED
 
+    # 7. Title explicitly mentioning (USD) or "em dólar" -> rejected even without "5+ anos" in description!
+    usd_title_only = JobPosting(
+        external_id="gh_usd_only",
+        source="github:backend-br/vagas",
+        title="[Remoto] Back-end Engineer .Net (USD)",
+        company="Strider",
+        location="Remoto",
+        url="https://github.com/backend-br/vagas/issues/99999",
+        description="Vaga remota para desenvolvedor Node.js / .NET com pagamento em dólar.",
+        track_hint="backend",
+    )
+    _, st_usd = matcher.evaluate(usd_title_only)
+    assert st_usd == JobStatus.REJECTED
+
 
 def test_telegram_human_buttons_ok_enters_report_and_fail_triggers_self_improvement(tmp_path: Path):
     s = _make_settings(tmp_path)
