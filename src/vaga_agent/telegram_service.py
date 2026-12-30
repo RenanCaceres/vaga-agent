@@ -164,11 +164,12 @@ class TelegramService:
         - A `💬 Responder` inline button that opens Telegram's native ForceReply input box
           linked directly to this `#Q<id>` question!
         """
+        clean_q = re.sub(r"\s*\bundefined\b\s*$", "", question_text or "", flags=re.IGNORECASE).strip()
         lines = [
             f"❓ Pergunta personalizada (#Q{question_id})",
             f"📌 Vaga: {job_title} — {company}",
             "",
-            f"📝 Pergunta:\n{question_text}",
+            f"📝 Pergunta:\n{clean_q}",
         ]
         if options:
             opt_lines = "\n".join(f"• {opt}" for opt in options[:15])
@@ -207,14 +208,12 @@ class TelegramService:
         db: Database,
         qa: QAManager,
         feedback_analyzer: Any | None = None,
+        poll_timeout: int = 0,
     ) -> list[dict[str, Any]]:
         """
         Polls Telegram Bot API `getUpdates` for BOTH `message` and `callback_query` (strictly
-        for the configured chat_id):
-        - Handles `✅ Deu certo` / `❌ Não deu certo` inline buttons
-        - Handles feedback justifications (`#F<id>`) and runs self-improvement diagnosis
-        - Handles `#Q<id>` replies for Gupy/portal custom questions
-        - Handles remote commands (`/status`, `/perguntas`, `/melhorias`, `/pausar`, `/retomar`).
+        for the configured chat_id). Supports real-time long-polling (`poll_timeout=20`) so
+        inline button taps respond in <300ms even while Chromium is busy!
         """
         if not self.is_configured:
             return []
@@ -227,7 +226,7 @@ class TelegramService:
 
         url = f"https://api.telegram.org/bot{self.settings.telegram_bot_token}/getUpdates"
         params: dict[str, Any] = {
-            "timeout": 0,
+            "timeout": max(0, int(poll_timeout)),
             "limit": 50,
             "allowed_updates": '["message","callback_query"]',
         }
@@ -235,7 +234,7 @@ class TelegramService:
             params["offset"] = last_update_id + 1
 
         try:
-            with httpx.Client(timeout=15.0) as client:
+            with httpx.Client(timeout=max(15.0, float(poll_timeout) + 15.0)) as client:
                 resp = client.get(url, params=params)
                 if resp.status_code != 200:
                     logger.debug("Telegram getUpdates HTTP %d", resp.status_code)

@@ -448,19 +448,45 @@ class BrowserApplier:
                 return self._pause_for_unknown_question(job_row, apply_url, missing[0])
 
             # Check for finalization vs next-step button (including Gupy's "Responder agora" interstitial!)
-            final_btn = page.locator(
+            # Prefer a visible button inside an active Gupy dialog if one is open, and never hang 30s on an occluded button.
+            btn_selector = (
                 'button:has-text("Responder agora"), a:has-text("Responder agora"), '
-                'button:has-text("Finalizar candidatura"), button:has-text("Enviar candidatura"), '
+                'button:has-text("Finalizar candidatura"):not(#dialog-give-up-personalization-step), '
+                'button:has-text("Enviar candidatura"), '
                 'button:has-text("Enviar respostas"), button:has-text("Confirmar e enviar"), '
                 'button:has-text("Concluir cadastro"), button:has-text("Salvar e continuar"), '
                 'button:has-text("Salvar e avançar"), button:has-text("Próxima etapa"), '
                 'button:has-text("Próxima"), button:has-text("Avançar"), button:has-text("Continuar"), '
-                'button:has-text("Candidatar-se"), button[type="submit"]:not(#button-signin)'
+                'button:has-text("Candidatar-se"), button[type="submit"]:not(#button-signin):not(#dialog-give-up-personalization-step)'
             )
-            if final_btn.count() == 0 or not final_btn.first.is_visible() or final_btn.first.is_disabled():
+            dialog_btn = page.locator('[role="dialog"] button:visible')
+            final_btn = page.locator(btn_selector)
+            chosen_btn = None
+            if dialog_btn.count() > 0:
+                for di in range(min(dialog_btn.count(), 6)):
+                    dbtn = dialog_btn.nth(di)
+                    try:
+                        if not dbtn.is_visible() or dbtn.is_disabled():
+                            continue
+                        dtxt = (dbtn.inner_text() or "").strip().lower()
+                        if any(k in dtxt for k in ("responder", "continuar", "avançar", "enviar", "confirmar", "salvar", "finalizar")):
+                            chosen_btn = dbtn
+                            break
+                    except Exception:
+                        continue
+            if chosen_btn is None:
+                for bi in range(min(final_btn.count(), 8)):
+                    cand = final_btn.nth(bi)
+                    try:
+                        if cand.is_visible() and not cand.is_disabled():
+                            chosen_btn = cand
+                            break
+                    except Exception:
+                        continue
+            if chosen_btn is None:
                 break
 
-            btn_label = (final_btn.first.inner_text() or "").strip()
+            btn_label = (chosen_btn.inner_text() or "").strip()
             if self.settings.dry_run:
                 shot = self.settings.screenshots_dir / f"job_{job_id}_gupy_dryrun.png"
                 page.screenshot(path=str(shot), full_page=False)
@@ -472,7 +498,11 @@ class BrowserApplier:
                 )
                 return JobStatus.SIMULATED_DRY_RUN
 
-            final_btn.first.click()
+            try:
+                chosen_btn.click(timeout=8000)
+            except Exception as click_exc:
+                logger.info("Gupy button '%s' on job #%d not clickable: %s", btn_label, job_id, click_exc)
+                break
             self._wait_for_gupy_hydration(page, timeout_ms=15000)
             self._dismiss_cookie_banner(page)
 
@@ -1100,7 +1130,7 @@ class BrowserApplier:
                     return '';
                 }"""
             )
-            return str(q or "").strip()[:220]
+            return re.sub(r"\s*\bundefined\b\s*$", "", str(q or ""), flags=re.IGNORECASE).strip()[:220]
         except Exception:
             return ""
 

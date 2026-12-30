@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from typing import Any
 
 from apscheduler.schedulers.blocking import BlockingScheduler
@@ -58,6 +60,8 @@ class VagaOrchestrator:
         # Shared SearchClient so a tripped circuit breaker (e.g., Serper out of credits)
         # immediately switches BOTH LinkedInPostsCollector and GupySearchCollector to backup!
         self.search_client = SearchClient(settings)
+        self._apply_lock = threading.Lock()
+        self._tg_thread_started = False
 
         self.collectors = [
             WhatsAppGroupsCollector(settings, self.llm, self.telegram),
@@ -110,41 +114,83 @@ class VagaOrchestrator:
         return stats
 
     def process_pending_applications(self) -> dict[str, int]:
-        counts: dict[str, int] = {}
-        queue = self.db.list_jobs_by_status([JobStatus.READY_TO_RESUME, JobStatus.READY_TO_APPLY], limit=25)
-        for row in queue:
-            channel = row.get("apply_channel") or ApplyChannel.UNKNOWN.value
-            recruiter_email = (row.get("recruiter_email") or "").strip()
+        if not self._apply_lock.acquire(blocking=False):
+            logger.info("process_pending_applications already running; skipping overlapping trigger.")
+            return {}
+        try:
+            counts: dict[str, int] = {}
+            queue = self.db.list_jobs_by_status([JobStatus.READY_TO_RESUME, JobStatus.READY_TO_APPLY], limit=25)
+            for row in queue:
+                channel = row.get("apply_channel") or ApplyChannel.UNKNOWN.value
+                recruiter_email = (row.get("recruiter_email") or "").strip()
 
-            if recruiter_email and channel in (ApplyChannel.EMAIL.value, ApplyChannel.BOTH.value):
-                final_status = self.email_applier.apply(row)
-            else:
-                final_status = self.browser_applier.apply(row)
+                if recruiter_email and channel in (ApplyChannel.EMAIL.value, ApplyChannel.BOTH.value):
+                    final_status = self.email_applier.apply(row)
+                else:
+                    final_status = self.browser_applier.apply(row)
 
-            counts[final_status.value] = counts.get(final_status.value, 0) + 1
-        logger.info("process_pending_applications finished: %s", counts)
-        return counts
+                counts[final_status.value] = counts.get(final_status.value, 0) + 1
+            logger.info("process_pending_applications finished: %s", counts)
+            return counts
+        finally:
+            self._apply_lock.release()
+
+    def _trigger_async_apply(self) -> None:
+        threading.Thread(target=self.process_pending_applications, name="async-apply", daemon=True).start()
+
+    def _telegram_long_poll_worker(self) -> None:
+        """
+        Dedicated real-time Telegram listener thread (long-polling timeout=20s).
+        Responds to inline buttons (`Entre 8 e 9`, `💬 Responder`, `✅ Deu certo`, `❌ Não deu certo`,
+        `/status`, `/pausar`) in <300ms EVEN WHILE Chromium/Gupy is running!
+        """
+        logger.info("Started dedicated real-time Telegram long-polling thread.")
+        while True:
+            try:
+                resolved = self.telegram.poll_qa_replies(
+                    self.db,
+                    self.qa,
+                    feedback_analyzer=self.feedback_analyzer,
+                    poll_timeout=20,
+                )
+                if resolved:
+                    logger.info("Resolved %d Telegram Q&A answers; triggering async resume", len(resolved))
+                    self._trigger_async_apply()
+            except Exception as exc:
+                logger.warning("Telegram long-poll worker error: %s", exc)
+                time.sleep(3)
+
+    def start_telegram_listener(self) -> None:
+        if self.telegram.is_configured and not self._tg_thread_started:
+            self._tg_thread_started = True
+            t = threading.Thread(target=self._telegram_long_poll_worker, name="telegram-long-poll", daemon=True)
+            t.start()
 
     def poll_telegram_replies(self) -> list[dict[str, Any]]:
         if not self.telegram.is_configured:
             return []
         resolved = self.telegram.poll_qa_replies(self.db, self.qa, feedback_analyzer=self.feedback_analyzer)
         if resolved:
-            logger.info("Resolved %d Q&A Telegram replies; triggering queue resume", len(resolved))
-            self.process_pending_applications()
+            logger.info("Resolved %d Q&A Telegram replies; triggering async resume", len(resolved))
+            self._trigger_async_apply()
         return resolved
 
     def poll_qa_replies(self) -> list[dict[str, Any]]:
+        # When the dedicated Telegram long-poll thread is running, avoid concurrent getUpdates conflicts
         resolved_tg = (
-            self.telegram.poll_qa_replies(self.db, self.qa, feedback_analyzer=self.feedback_analyzer)
-            if self.telegram.is_configured
-            else []
+            []
+            if self._tg_thread_started
+            else (
+                self.telegram.poll_qa_replies(self.db, self.qa, feedback_analyzer=self.feedback_analyzer)
+                if self.telegram.is_configured
+                else []
+            )
         )
         resolved_email = self.email.poll_qa_replies(self.db, self.qa)
         resolved = resolved_tg + resolved_email
         if resolved:
-            logger.info("Resolved %d Q&A replies (telegram=%d, email=%d); triggering queue resume", len(resolved), len(resolved_tg), len(resolved_email))
-            self.process_pending_applications()
+            logger.info("Resolved %d Q&A replies (telegram=%d, email=%d); triggering async resume", len(resolved), len(resolved_tg), len(resolved_email))
+            self._trigger_async_apply()
         return resolved
 
     def run_once(self) -> dict[str, Any]:
@@ -163,6 +209,9 @@ class VagaOrchestrator:
             self.settings.daily_report_hour,
             self.settings.daily_report_minute,
         )
+        # Start real-time Telegram listener FIRST so inline buttons NEVER freeze during run_once()!
+        self.start_telegram_listener()
+
         # Run an initial pass on startup
         self.run_once()
 
@@ -171,13 +220,6 @@ class VagaOrchestrator:
             self.collect_and_evaluate,
             IntervalTrigger(minutes=self.settings.collect_interval_minutes),
             id="collect_and_evaluate",
-            max_instances=1,
-            coalesce=True,
-        )
-        scheduler.add_job(
-            self.poll_telegram_replies,
-            IntervalTrigger(seconds=30),
-            id="poll_telegram_replies",
             max_instances=1,
             coalesce=True,
         )
