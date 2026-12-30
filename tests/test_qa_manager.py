@@ -63,3 +63,56 @@ def test_unknown_question_pause_email_reply_and_memorization(tmp_path: Path):
     assert db.get_job(job_id)["status"] == JobStatus.READY_TO_RESUME.value
     remembered = qa.lookup_answer("Você já trabalhou com Kubernetes em ambiente produtivo AWS?")
     assert remembered is not None and "Docker Compose" in remembered
+
+
+def test_telegram_interactive_qa_swipe_reply_memorizes_and_unlocks_multiple_jobs(tmp_path: Path):
+    from vaga_agent.browser_lock import is_manual_control_active
+    from vaga_agent.telegram_service import TelegramService
+
+    s = load_settings(ROOT)
+    s.llm_provider = "offline"
+    s.data_dir = tmp_path / "data"
+    s.ensure_directories()
+    s.telegram_bot_token = "fake-token"
+    s.telegram_chat_id = "123456"
+
+    db = Database(tmp_path / "tg_qa.db")
+    qa = QAManager(s, db)
+    tg = TelegramService(s)
+
+    j1, _ = db.upsert_job(
+        JobPosting(external_id="gupy_a", source="gupy_search", title="Estágio IA A", company="EmpA", url="https://a.gupy.io/jobs/1")
+    )
+    j2, _ = db.upsert_job(
+        JobPosting(external_id="gupy_b", source="gupy_search", title="Estágio IA B", company="EmpB", url="https://b.gupy.io/jobs/2")
+    )
+
+    q_text = "Você tem disponibilidade para estagiar 30h semanais no período da manhã?"
+    q1 = qa.register_unknown_question(j1, q_text, options=["Sim", "Não"])
+    q2 = qa.register_unknown_question(j2, q_text, options=["Sim", "Não"])
+    db.set_question_telegram_message_id(q1, 9001)
+
+    # Swipe-to-reply matches exact question via telegram_message_id!
+    matched_id, clean = tg._match_reply_to_question("Sim", {"reply_to_message": {"message_id": 9001}}, db)
+    assert matched_id == q1 and clean == "Sim"
+
+    res = qa.apply_direct_answer(matched_id, clean)
+    assert res is not None and res["answer"] == "Sim"
+
+    # BOTH jobs waiting on the same question are automatically unlocked & answer is stored forever in qa_learned!
+    assert db.get_job(j1)["status"] == JobStatus.READY_TO_RESUME.value
+    assert db.get_job(j2)["status"] == JobStatus.READY_TO_RESUME.value
+    assert qa.lookup_answer(q_text) == "Sim"
+
+    # Explicit `#Q<id>` syntax works even with multiple open questions
+    q3 = qa.register_unknown_question(j1, "Qual seu nível em TypeScript?", options=["Básico", "Intermediário"])
+    mid3, ans3 = tg._match_reply_to_question(f"#Q{q3} Intermediário", {}, db)
+    assert mid3 == q3 and ans3 == "Intermediário"
+
+    # Remote /pausar and /retomar commands toggle MANUAL_CONTROL.lock cleanly
+    tg.send_text_with_id = lambda text, reply_to_message_id=None: 1  # type: ignore[method-assign]
+    assert is_manual_control_active(s.data_dir) is False
+    tg._handle_command("/pausar", db, None)
+    assert is_manual_control_active(s.data_dir) is True
+    tg._handle_command("/retomar", db, None)
+    assert is_manual_control_active(s.data_dir) is False

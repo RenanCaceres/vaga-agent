@@ -116,10 +116,21 @@ class VagaOrchestrator:
         logger.info("process_pending_applications finished: %s", counts)
         return counts
 
-    def poll_qa_replies(self) -> list[dict[str, Any]]:
-        resolved = self.email.poll_qa_replies(self.db, self.qa)
+    def poll_telegram_replies(self) -> list[dict[str, Any]]:
+        if not self.telegram.is_configured:
+            return []
+        resolved = self.telegram.poll_qa_replies(self.db, self.qa)
         if resolved:
-            logger.info("Resolved %d Q&A email replies; triggering queue resume", len(resolved))
+            logger.info("Resolved %d Q&A Telegram replies; triggering queue resume", len(resolved))
+            self.process_pending_applications()
+        return resolved
+
+    def poll_qa_replies(self) -> list[dict[str, Any]]:
+        resolved_tg = self.telegram.poll_qa_replies(self.db, self.qa) if self.telegram.is_configured else []
+        resolved_email = self.email.poll_qa_replies(self.db, self.qa)
+        resolved = resolved_tg + resolved_email
+        if resolved:
+            logger.info("Resolved %d Q&A replies (telegram=%d, email=%d); triggering queue resume", len(resolved), len(resolved_tg), len(resolved_email))
             self.process_pending_applications()
         return resolved
 
@@ -147,6 +158,13 @@ class VagaOrchestrator:
             self.collect_and_evaluate,
             IntervalTrigger(minutes=self.settings.collect_interval_minutes),
             id="collect_and_evaluate",
+            max_instances=1,
+            coalesce=True,
+        )
+        scheduler.add_job(
+            self.poll_telegram_replies,
+            IntervalTrigger(seconds=30),
+            id="poll_telegram_replies",
             max_instances=1,
             coalesce=True,
         )

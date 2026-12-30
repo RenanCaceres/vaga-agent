@@ -160,9 +160,10 @@ def main() -> None:
         print("⏸️ Automação de navegador da IA PAUSADA automaticamente enquanto você usa o noVNC.")
         try:
             # Wait briefly if the 24/7 daemon was finishing a Chromium step on the same profile
+            # Note: Chromium SingletonLock is a broken symlink when held, so check is_symlink() too!
             singleton_lock = settings.browser_profile_dir / "SingletonLock"
-            for _ in range(15):
-                if not singleton_lock.exists():
+            for _ in range(25):
+                if not (singleton_lock.exists() or singleton_lock.is_symlink()):
                     break
                 print("Aguardando o daemon encerrar a aba atual do Chromium...")
                 time.sleep(2)

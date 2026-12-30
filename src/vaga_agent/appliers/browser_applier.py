@@ -327,8 +327,8 @@ class BrowserApplier:
             # Upload tailored resume PDF if resume upload input is visible
             self._upload_pdf_if_present(page, job_id, pdf_path_str)
 
-            # Fill inputs, textareas and selects with QAManager
-            missing = self._fill_visible_fields(page, job_id, contract, work_mode)
+            # Fill inputs, textareas, selects, radios, comboboxes & terms with QAManager
+            missing = self._fill_visible_fields(page, job_id, contract, work_mode, is_gupy=True)
             if missing:
                 return self._pause_for_unknown_question(job_row, apply_url, missing[0])
 
@@ -336,7 +336,9 @@ class BrowserApplier:
             final_btn = page.locator(
                 'button:has-text("Finalizar candidatura"), button:has-text("Enviar candidatura"), '
                 'button:has-text("Concluir cadastro"), button:has-text("Salvar e continuar"), '
-                'button:has-text("Continuar"), button[type="submit"]'
+                'button:has-text("Salvar e avançar"), button:has-text("Próxima etapa"), '
+                'button:has-text("Avançar"), button:has-text("Continuar"), '
+                'button:has-text("Candidatar-se"), button[type="submit"]'
             )
             if final_btn.count() == 0 or not final_btn.first.is_visible():
                 break
@@ -461,76 +463,252 @@ class BrowserApplier:
         job_id: int,
         contract: ContractType,
         work_mode: WorkMode,
-    ) -> list[tuple[str, str]]:
-        missing_questions: list[tuple[str, str]] = []
+        is_gupy: bool = False,
+    ) -> list[tuple[str, str, list[str]]]:
+        """
+        Fills visible form controls (text/textarea, native select, radio groups, custom React comboboxes,
+        and consent checkboxes). Returns a list of `(question_label, selector_hint, options)` for any
+        unanswered required question so the agent can ask the user on Telegram and persist the answer.
+        """
+        missing_questions: list[tuple[str, str, list[str]]] = []
+
+        # 0. Check consent / LGPD / terms checkboxes when visible and unchecked
+        checkboxes = page.locator('input[type="checkbox"]')
+        for idx in range(min(checkboxes.count(), 25)):
+            cb = checkboxes.nth(idx)
+            try:
+                if not cb.is_visible() or cb.is_disabled() or cb.is_checked():
+                    continue
+                lbl = self._resolve_field_label(page, cb)
+                low_lbl = lbl.lower()
+                if any(k in low_lbl for k in ("concordo", "termos", "privacidade", "lgpd", "declaro", "autorizo", "política")):
+                    cb.check(force=True)
+            except Exception:
+                continue
 
         # 1. Text / email / tel / url / number / textarea inputs
         fields = page.locator(
-            'input[type="text"], input[type="email"], input[type="tel"], input[type="url"], input[type="number"], textarea'
+            'input[type="text"], input[type="email"], input[type="tel"], input[type="url"], input[type="number"], input:not([type]), textarea'
         )
-        for idx in range(min(fields.count(), 40)):
+        for idx in range(min(fields.count(), 50)):
             el = fields.nth(idx)
             try:
                 if not el.is_visible() or el.is_disabled():
+                    continue
+                if el.get_attribute("readonly") is not None:
+                    continue
+                # Skip search bars / filter inputs outside forms
+                role = (el.get_attribute("role") or "").lower()
+                if role == "searchbox":
                     continue
                 if (el.input_value() or "").strip():
                     continue
                 label = self._resolve_field_label(page, el)
                 if not label:
                     continue
-                is_required = el.get_attribute("required") is not None or el.get_attribute("aria-required") == "true" or "*" in label
+                low_lbl = label.lower()
+                if any(skip in low_lbl for skip in ("buscar", "pesquisar", "search", "filtrar")):
+                    continue
+
+                is_optional = "opcional" in low_lbl or "optional" in low_lbl
+                is_required = (
+                    el.get_attribute("required") is not None
+                    or el.get_attribute("aria-required") == "true"
+                    or "*" in label
+                    or (is_gupy and not is_optional)
+                )
                 answer = self.qa.lookup_answer(label, contract_type=contract, work_mode=work_mode)
                 if answer:
-                    if (el.get_attribute("type") or "").lower() == "number":
+                    el_type = (el.get_attribute("type") or "").lower()
+                    if el_type == "number":
                         digits = re.sub(r"[^\d]", "", answer)
                         answer = digits or answer
+                    elif el_type == "tel" or any(k in low_lbl for k in ("celular", "telefone", "whatsapp", "phone")):
+                        # If a country-code selector (+55 / BR+55) is next to this input, strip leading +55
+                        if page.locator('text=/BR\\+55|\\+55/').count() > 0:
+                            answer = re.sub(r"^\+?55\s*", "", answer).strip()
                     el.fill(answer)
                 elif is_required:
                     selector_hint = el.get_attribute("name") or el.get_attribute("id") or f"field_{idx}"
-                    missing_questions.append((label, selector_hint))
+                    missing_questions.append((label, selector_hint, []))
             except Exception as exc:
                 logger.debug("Skipping field %d on job #%d: %s", idx, job_id, exc)
 
         # 2. Native <select> dropdowns
         selects = page.locator("select")
-        for idx in range(min(selects.count(), 20)):
+        for idx in range(min(selects.count(), 25)):
             sel = selects.nth(idx)
             try:
                 if not sel.is_visible() or sel.is_disabled():
                     continue
-                if (sel.input_value() or "").strip():
+                cur_val = (sel.input_value() or "").strip()
+                if cur_val and cur_val.lower() not in ("", "selecione", "select", "0"):
                     continue
                 label = self._resolve_field_label(page, sel)
                 if not label:
                     continue
-                is_required = sel.get_attribute("required") is not None or sel.get_attribute("aria-required") == "true" or "*" in label
-                answer = self.qa.lookup_answer(label, contract_type=contract, work_mode=work_mode)
-                if answer:
-                    options = sel.locator("option")
+                low_lbl = label.lower()
+                if any(skip in low_lbl for skip in ("código do país", "ddi", "country code")):
+                    continue
+
+                opt_els = sel.locator("option")
+                opt_pairs: list[tuple[str, str]] = []
+                for oi in range(opt_els.count()):
+                    opt = opt_els.nth(oi)
+                    opt_val = (opt.get_attribute("value") or "").strip()
+                    opt_txt = (opt.inner_text() or "").strip()
+                    if opt_val and opt_txt and opt_txt.lower() not in ("selecione", "selecione...", "escolha uma opção"):
+                        opt_pairs.append((opt_val, opt_txt))
+                opt_labels = [t for _, t in opt_pairs]
+
+                is_optional = "opcional" in low_lbl or "optional" in low_lbl
+                is_required = (
+                    sel.get_attribute("required") is not None
+                    or sel.get_attribute("aria-required") == "true"
+                    or "*" in label
+                    or (is_gupy and not is_optional)
+                )
+                answer = self.qa.lookup_answer(label, contract_type=contract, work_mode=work_mode, options=opt_labels)
+                if answer and opt_pairs:
                     best_val = None
                     best_score = 0.0
                     ans_low = answer.lower()
-                    for oi in range(options.count()):
-                        opt = options.nth(oi)
-                        opt_text = (opt.inner_text() or "").strip().lower()
-                        opt_val = opt.get_attribute("value") or ""
-                        if not opt_val:
-                            continue
-                        if opt_text in ans_low or ans_low in opt_text:
-                            score = 0.95
+                    for opt_val, opt_txt in opt_pairs:
+                        t_low = opt_txt.lower()
+                        if t_low == ans_low:
+                            score = 1.0
+                        elif t_low in ans_low or ans_low in t_low:
+                            score = 0.94
                         else:
-                            score = SequenceMatcher(None, ans_low, opt_text).ratio()
+                            score = SequenceMatcher(None, ans_low, t_low).ratio()
                         if score > best_score:
                             best_score = score
                             best_val = opt_val
                     if best_val and best_score >= 0.55:
                         sel.select_option(best_val)
                     elif is_required:
-                        missing_questions.append((label, sel.get_attribute("name") or f"select_{idx}"))
+                        missing_questions.append((label, sel.get_attribute("name") or f"select_{idx}", opt_labels))
                 elif is_required:
-                    missing_questions.append((label, sel.get_attribute("name") or f"select_{idx}"))
+                    missing_questions.append((label, sel.get_attribute("name") or f"select_{idx}", opt_labels))
             except Exception as exc:
                 logger.debug("Skipping select %d on job #%d: %s", idx, job_id, exc)
+
+        # 3. Radio button groups (very common on Gupy personalized questions!)
+        radios = page.locator('input[type="radio"]')
+        seen_radio_groups: set[str] = set()
+        for idx in range(min(radios.count(), 60)):
+            rad = radios.nth(idx)
+            try:
+                if not rad.is_visible() or rad.is_disabled():
+                    continue
+                rname = (rad.get_attribute("name") or "").strip()
+                if not rname or rname in seen_radio_groups:
+                    continue
+                seen_radio_groups.add(rname)
+
+                group_radios = page.locator(f'input[type="radio"][name="{rname}"]')
+                already_checked = False
+                opt_nodes: list[tuple[Any, str]] = []
+                for gi in range(group_radios.count()):
+                    gr = group_radios.nth(gi)
+                    if gr.is_checked():
+                        already_checked = True
+                        break
+                    opt_txt = self._resolve_radio_option_label(page, gr)
+                    if opt_txt:
+                        opt_nodes.append((gr, opt_txt))
+                if already_checked or not opt_nodes:
+                    continue
+
+                q_label = self._resolve_radio_group_question(rad) or rname
+                low_q = q_label.lower()
+                is_optional = "opcional" in low_q or "optional" in low_q
+                is_required = is_gupy and not is_optional or "*" in q_label or rad.get_attribute("required") is not None
+                opt_labels = [t for _, t in opt_nodes]
+
+                answer = self.qa.lookup_answer(q_label, contract_type=contract, work_mode=work_mode, options=opt_labels)
+                if answer:
+                    best_node = None
+                    best_score = 0.0
+                    ans_low = answer.lower()
+                    for node, txt in opt_nodes:
+                        t_low = txt.lower()
+                        if t_low == ans_low:
+                            score = 1.0
+                        elif t_low in ans_low or ans_low in t_low:
+                            score = 0.94
+                        else:
+                            score = SequenceMatcher(None, ans_low, t_low).ratio()
+                        if score > best_score:
+                            best_score = score
+                            best_node = node
+                    if best_node is not None and best_score >= 0.55:
+                        best_node.check(force=True)
+                    elif is_required:
+                        missing_questions.append((q_label, f"radio:{rname}", opt_labels))
+                elif is_required:
+                    missing_questions.append((q_label, f"radio:{rname}", opt_labels))
+            except Exception as exc:
+                logger.debug("Skipping radio group %d on job #%d: %s", idx, job_id, exc)
+
+        # 4. Custom React comboboxes / dropdowns (e.g., Gupy MUI/Chakra selects)
+        combos = page.locator('[role="combobox"], button[aria-haspopup="listbox"]')
+        for idx in range(min(combos.count(), 20)):
+            cb = combos.nth(idx)
+            try:
+                if not cb.is_visible() or cb.is_disabled():
+                    continue
+                cur_txt = (cb.inner_text() or cb.get_attribute("value") or "").strip()
+                # Skip country code dropdowns (BR+55) or already selected real values
+                if any(tok in cur_txt for tok in ("+55", "BR+")) or (
+                    cur_txt and cur_txt.lower() not in ("selecione", "selecione...", "selecione uma opção", "escolha", "select")
+                ):
+                    continue
+                label = self._resolve_field_label(page, cb)
+                if not label:
+                    continue
+                low_lbl = label.lower()
+                if any(skip in low_lbl for skip in ("país", "country", "ddi", "idioma da página")):
+                    continue
+
+                is_optional = "opcional" in low_lbl or "optional" in low_lbl
+                is_required = is_gupy and not is_optional or "*" in label or cb.get_attribute("aria-required") == "true"
+
+                # Open dropdown briefly to inspect available options
+                cb.click(timeout=2500)
+                page.wait_for_timeout(400)
+                opts = page.locator('[role="option"], [role="listbox"] li')
+                opt_labels: list[str] = []
+                for oi in range(min(opts.count(), 25)):
+                    ot = (opts.nth(oi).inner_text() or "").strip()
+                    if ot and ot not in opt_labels:
+                        opt_labels.append(ot)
+
+                answer = self.qa.lookup_answer(label, contract_type=contract, work_mode=work_mode, options=opt_labels)
+                clicked = False
+                if answer and opts.count() > 0:
+                    best_oi = -1
+                    best_score = 0.0
+                    ans_low = answer.lower()
+                    for oi in range(min(opts.count(), 25)):
+                        ot = (opts.nth(oi).inner_text() or "").strip().lower()
+                        if not ot:
+                            continue
+                        score = 1.0 if ot == ans_low else (0.94 if (ot in ans_low or ans_low in ot) else SequenceMatcher(None, ans_low, ot).ratio())
+                        if score > best_score:
+                            best_score = score
+                            best_oi = oi
+                    if best_oi >= 0 and best_score >= 0.55:
+                        opts.nth(best_oi).click(timeout=2500)
+                        page.wait_for_timeout(300)
+                        clicked = True
+
+                if not clicked:
+                    page.keyboard.press("Escape")
+                    if is_required:
+                        missing_questions.append((label, f"combobox_{idx}", opt_labels))
+            except Exception as exc:
+                logger.debug("Skipping combobox %d on job #%d: %s", idx, job_id, exc)
 
         return missing_questions
 
@@ -538,25 +716,35 @@ class BrowserApplier:
         self,
         job_row: dict[str, Any],
         apply_url: str,
-        question_pair: tuple[str, str],
+        question_item: tuple[str, str, list[str]],
     ) -> JobStatus:
         job_id = int(job_row["id"])
-        q_text, selector = question_pair
-        qid = self.qa.register_unknown_question(job_id, q_text, selector)
+        q_text, selector, options = question_item
+        qid = self.qa.register_unknown_question(job_id, q_text, selector, options=options)
+
+        # Primary interactive channel: Telegram (with swipe-to-reply + stored message_id!)
+        if self.telegram and self.telegram.is_configured:
+            mid = self.telegram.send_question_prompt(
+                question_id=qid,
+                job_title=job_row["title"],
+                company=job_row["company"],
+                job_url=apply_url,
+                question_text=q_text,
+                options=options,
+            )
+            if mid:
+                self.db.set_question_telegram_message_id(qid, mid)
+
+        # Secondary backup channel: Gmail email reply (#Q<id>)
         if not self.settings.dry_run:
             self.email.send_pending_question_email(
                 question_id=qid,
                 job_title=job_row["title"],
                 company=job_row["company"],
                 job_url=apply_url,
-                question_text=q_text,
+                question_text=q_text + (f"\nOpções: {', '.join(options)}" if options else ""),
             )
             self.db.mark_question_emailed(qid)
-        if self.telegram:
-            self.telegram.send_text(
-                f"❓ Nova pergunta (#Q{qid}) em {job_row['title']} ({job_row['company']}):\n"
-                f"{q_text}\n\nResponda o e-mail [VAGA-AGENT #Q{qid}] para o agente memorizar e continuar!"
-            )
         return JobStatus.WAITING_QA
 
     def _pause_for_human(
@@ -581,14 +769,48 @@ class BrowserApplier:
         aria = (el.get_attribute("aria-label") or "").strip()
         if aria:
             return aria
-        placeholder = (el.get_attribute("placeholder") or "").strip()
         el_id = (el.get_attribute("id") or "").strip()
         if el_id:
-            lbl = page.locator(f'label[for="{el_id}"]')
-            if lbl.count() > 0:
-                txt = (lbl.first.inner_text() or "").strip()
-                if txt:
-                    return txt
+            try:
+                lbl = page.locator(f'label[for="{el_id}"]')
+                if lbl.count() > 0:
+                    txt = (lbl.first.inner_text() or "").strip()
+                    if txt:
+                        return txt
+            except Exception:
+                pass
+        # React / Gupy ancestor label resolution (walks up 4 levels to find sibling <label>/<legend>)
+        try:
+            near_lbl = el.evaluate(
+                """e => {
+                    const labelledBy = e.getAttribute('aria-labelledby');
+                    if (labelledBy) {
+                        const ref = document.getElementById(labelledBy.split(' ')[0]);
+                        if (ref && ref.innerText.trim()) return ref.innerText.trim();
+                    }
+                    let cur = e.parentElement;
+                    for (let depth = 0; depth < 4 && cur; depth++) {
+                        const lbl = cur.querySelector(':scope > label, :scope > legend, label, legend');
+                        if (lbl && !lbl.contains(e) && lbl.innerText.trim()) {
+                            return lbl.innerText.trim();
+                        }
+                        if (lbl && lbl.contains(e)) {
+                            const cloned = lbl.cloneNode(true);
+                            cloned.querySelectorAll('input,select,textarea').forEach(n => n.remove());
+                            const t = cloned.innerText.trim();
+                            if (t) return t;
+                        }
+                        cur = cur.parentElement;
+                    }
+                    return '';
+                }"""
+            )
+            if near_lbl and len(near_lbl.strip()) <= 220:
+                return str(near_lbl).strip()
+        except Exception:
+            pass
+
+        placeholder = (el.get_attribute("placeholder") or "").strip()
         name = (el.get_attribute("name") or "").strip()
         if placeholder or name:
             return placeholder or name
@@ -598,6 +820,58 @@ class BrowserApplier:
         if el_type == "email":
             return "email"
         return ""
+
+    def _resolve_radio_option_label(self, page: Any, rad: Any) -> str:
+        el_id = (rad.get_attribute("id") or "").strip()
+        if el_id:
+            try:
+                lbl = page.locator(f'label[for="{el_id}"]')
+                if lbl.count() > 0:
+                    txt = (lbl.first.inner_text() or "").strip()
+                    if txt:
+                        return txt
+            except Exception:
+                pass
+        try:
+            txt = rad.evaluate(
+                """e => {
+                    const p = e.closest('label');
+                    if (p && p.innerText.trim()) return p.innerText.trim();
+                    const sib = e.nextElementSibling;
+                    if (sib && sib.innerText && sib.innerText.trim()) return sib.innerText.trim();
+                    return e.value || '';
+                }"""
+            )
+            return str(txt or "").strip()
+        except Exception:
+            return (rad.get_attribute("value") or "").strip()
+
+    def _resolve_radio_group_question(self, rad: Any) -> str:
+        try:
+            q = rad.evaluate(
+                """e => {
+                    const fs = e.closest('fieldset, [role="radiogroup"]');
+                    if (fs) {
+                        const leg = fs.querySelector('legend, h3, h4, p, [class*="title"], [class*="label"]');
+                        if (leg && leg.innerText.trim()) return leg.innerText.trim();
+                        if (fs.getAttribute('aria-label')) return fs.getAttribute('aria-label').trim();
+                        const prev = fs.previousElementSibling;
+                        if (prev && prev.innerText && prev.innerText.trim()) return prev.innerText.trim();
+                    }
+                    let cur = e.parentElement;
+                    for (let d = 0; d < 5 && cur; d++) {
+                        const hdr = cur.querySelector(':scope > legend, :scope > label, :scope > p, :scope > h3, :scope > h4');
+                        if (hdr && hdr.innerText.trim() && hdr.innerText.trim().length > 4) {
+                            return hdr.innerText.trim();
+                        }
+                        cur = cur.parentElement;
+                    }
+                    return '';
+                }"""
+            )
+            return str(q or "").strip()[:220]
+        except Exception:
+            return ""
 
     def _dismiss_cookie_banner(self, page: Any) -> None:
         """Dismisses cookie consent banners (e.g., OneTrust on Gupy) that can obscure form submit buttons."""

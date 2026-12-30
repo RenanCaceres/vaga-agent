@@ -87,6 +87,8 @@ class Database:
                     status TEXT NOT NULL DEFAULT 'OPEN',
                     answer_text TEXT DEFAULT '',
                     email_sent INTEGER DEFAULT 0,
+                    telegram_message_id INTEGER DEFAULT 0,
+                    options_json TEXT DEFAULT '',
                     created_at TEXT NOT NULL,
                     answered_at TEXT DEFAULT ''
                 );
@@ -97,11 +99,23 @@ class Database:
                     processed_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS kv_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
                 CREATE INDEX IF NOT EXISTS idx_jobs_discovered ON jobs(discovered_at);
                 CREATE INDEX IF NOT EXISTS idx_pq_status ON pending_questions(status);
                 """
             )
+            # Safe schema migration for existing SQLite databases
+            pq_cols = {r["name"] for r in conn.execute("PRAGMA table_info(pending_questions)").fetchall()}
+            if "telegram_message_id" not in pq_cols:
+                conn.execute("ALTER TABLE pending_questions ADD COLUMN telegram_message_id INTEGER DEFAULT 0")
+            if "options_json" not in pq_cols:
+                conn.execute("ALTER TABLE pending_questions ADD COLUMN options_json TEXT DEFAULT ''")
 
     def upsert_job(self, job: JobPosting) -> tuple[int, bool]:
         """Inserts a new job if not already seen. Returns (job_id, is_new)."""
@@ -294,9 +308,15 @@ class Database:
             )
 
     def create_pending_question(
-        self, job_id: int, question_text: str, normalized_key: str, field_selector: str = ""
+        self,
+        job_id: int,
+        question_text: str,
+        normalized_key: str,
+        field_selector: str = "",
+        options: list[str] | None = None,
     ) -> int:
         now = _utc_now()
+        opt_json = json.dumps(options or [], ensure_ascii=False)
         with self._connect() as conn:
             existing = conn.execute(
                 """
@@ -309,10 +329,13 @@ class Database:
                 return int(existing["id"])
             cur = conn.execute(
                 """
-                INSERT INTO pending_questions (job_id, question_text, normalized_key, field_selector, status, created_at)
-                VALUES (?, ?, ?, ?, 'OPEN', ?)
+                INSERT INTO pending_questions (
+                    job_id, question_text, normalized_key, field_selector,
+                    options_json, status, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, 'OPEN', ?)
                 """,
-                (job_id, question_text, normalized_key, field_selector, now),
+                (job_id, question_text, normalized_key, field_selector, opt_json, now),
             )
             return int(cur.lastrowid)
 
@@ -320,12 +343,57 @@ class Database:
         with self._connect() as conn:
             conn.execute("UPDATE pending_questions SET email_sent = 1 WHERE id = ?", (question_id,))
 
+    def set_question_telegram_message_id(self, question_id: int, telegram_message_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE pending_questions SET telegram_message_id = ? WHERE id = ?",
+                (int(telegram_message_id), question_id),
+            )
+
+    def find_open_question_by_telegram_message_id(self, telegram_message_id: int) -> PendingQuestion | None:
+        with self._connect() as conn:
+            r = conn.execute(
+                """
+                SELECT pq.*, j.title AS job_title, j.company AS company
+                FROM pending_questions pq
+                JOIN jobs j ON j.id = pq.job_id
+                WHERE pq.telegram_message_id = ? AND pq.status = 'OPEN'
+                ORDER BY pq.id DESC LIMIT 1
+                """,
+                (int(telegram_message_id),),
+            ).fetchone()
+            if not r:
+                return None
+            return PendingQuestion(
+                id=int(r["id"]),
+                job_id=int(r["job_id"]),
+                job_title=r["job_title"],
+                company=r["company"],
+                question_text=r["question_text"],
+                normalized_key=r["normalized_key"],
+                field_selector=r["field_selector"],
+                status=r["status"],
+                answer_text=r["answer_text"],
+                created_at=r["created_at"],
+                answered_at=r["answered_at"],
+            )
+
     def answer_pending_question(self, question_id: int, answer_text: str) -> PendingQuestion | None:
         now = _utc_now()
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM pending_questions WHERE id = ?", (question_id,)).fetchone()
             if not row:
                 return None
+            # Find all jobs sharing this same open normalized_key so answering ONCE unlocks ALL of them!
+            affected_jobs = {
+                int(r["job_id"])
+                for r in conn.execute(
+                    "SELECT DISTINCT job_id FROM pending_questions WHERE (id = ? OR normalized_key = ?) AND status = 'OPEN'",
+                    (question_id, row["normalized_key"]),
+                ).fetchall()
+            }
+            affected_jobs.add(int(row["job_id"]))
+
             conn.execute(
                 "UPDATE pending_questions SET status = 'ANSWERED', answer_text = ?, answered_at = ? WHERE id = ?",
                 (answer_text.strip(), now, question_id),
@@ -349,22 +417,23 @@ class Database:
                 """,
                 (answer_text.strip(), now, row["normalized_key"]),
             )
-            # Check if job has no remaining open questions -> mark READY_TO_RESUME
-            open_left = conn.execute(
-                "SELECT COUNT(*) AS c FROM pending_questions WHERE job_id = ? AND status = 'OPEN'",
-                (row["job_id"],),
-            ).fetchone()
-            if open_left and int(open_left["c"]) == 0:
-                conn.execute(
-                    "UPDATE jobs SET status = ?, notes = ?, updated_at = ? WHERE id = ? AND status = ?",
-                    (
-                        JobStatus.READY_TO_RESUME.value,
-                        f"Pergunta #Q{question_id} respondida; pronta para retomar.",
-                        now,
-                        row["job_id"],
-                        JobStatus.WAITING_QA.value,
-                    ),
-                )
+            # Unlock EVERY job whose remaining open questions dropped to 0 -> READY_TO_RESUME
+            for jid in affected_jobs:
+                open_left = conn.execute(
+                    "SELECT COUNT(*) AS c FROM pending_questions WHERE job_id = ? AND status = 'OPEN'",
+                    (jid,),
+                ).fetchone()
+                if open_left and int(open_left["c"]) == 0:
+                    conn.execute(
+                        "UPDATE jobs SET status = ?, notes = ?, updated_at = ? WHERE id = ? AND status = ?",
+                        (
+                            JobStatus.READY_TO_RESUME.value,
+                            f"Pergunta #Q{question_id} respondida e salva no banco; pronta para retomar.",
+                            now,
+                            jid,
+                            JobStatus.WAITING_QA.value,
+                        ),
+                    )
             return PendingQuestion(
                 id=int(row["id"]),
                 job_id=int(row["job_id"]),
@@ -417,4 +486,20 @@ class Database:
             conn.execute(
                 "INSERT OR IGNORE INTO processed_emails (message_id, kind, processed_at) VALUES (?, ?, ?)",
                 (message_id, kind, _utc_now()),
+            )
+
+    def get_kv(self, key: str, default: str = "") -> str:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM kv_state WHERE key = ?", (key,)).fetchone()
+            return str(row["value"]) if row else default
+
+    def set_kv(self, key: str, value: str) -> None:
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO kv_state (key, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (key, str(value), now),
             )
