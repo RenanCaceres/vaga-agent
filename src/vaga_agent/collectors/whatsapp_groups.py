@@ -48,18 +48,59 @@ STRUCTURE_SIGNAL_RE = re.compile(
     re.IGNORECASE,
 )
 
+PROMO_ONLY_RE = re.compile(
+    r"(aprenda\s+(?:a\s+)?programar\s+do\s+zero|aprenda\s+programa[cç][aã]o\s+do\s+zero|"
+    r"promo[cç][aã]o\s+exclusiva|90%\s+off|de\s+r\$\s*\d+.*por\s+apenas\s+r\$|"
+    r"para\s+de\s+pagar\s+caro|grupo\s+(?:com|de)\s+bate[\s\-]?papo|"
+    r"criou\s+um\s+grupo\s+de\s+bate[\s\-]?papo|lembrando\s+que\s+temos\s+um\s+grupo)",
+    re.IGNORECASE,
+)
+
+PROMO_FOOTER_SPLIT_RE = re.compile(r"\n\s*[_\-=]{5,}\s*\n")
+URL_IN_LINE_RE = re.compile(r"https?://[^\s<>\"'\)\]]+", re.IGNORECASE)
+DIGEST_NOISE_LINE_RE = re.compile(
+    r"^(segue\s+as\s+vagas|postamos\s+muito\s+mais|confira\s+as\s+vagas|novas\s+vagas|"
+    r"vagas\s+de\s+hoje|compartilhe\s+com|entre\s+no\s+nosso|acesse\s+nosso|siga\s+nosso|"
+    r"mais\s+vagas\s+em|discord|telegram|whatsapp)",
+    re.IGNORECASE,
+)
+
 
 def _norm(text: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFKD", text or "") if not unicodedata.combining(c)).lower().strip()
 
 
+def _strip_whatsapp_promo_footer(text: str) -> str:
+    """Removes sponsor/affiliate course footers appended after `_____` / `-----` dividers."""
+    clean = (text or "").strip()
+    parts = PROMO_FOOTER_SPLIT_RE.split(clean)
+    if len(parts) <= 1:
+        return clean
+    kept: list[str] = [parts[0]]
+    for part in parts[1:]:
+        low = part.lower()
+        if PROMO_ONLY_RE.search(part) or any(tok in low for tok in ("hotmart.com", "kiwify", "eduzz", "cupom", "r$9", "por apenas")):
+            continue
+        kept.append(part)
+    return "\n".join(kept).strip()
+
+
+def _clean_whatsapp_title(raw: str) -> str:
+    t = re.sub(r"@all\b", "", raw or "", flags=re.IGNORECASE)
+    t = t.replace("*", "").replace("`", "")
+    # Strip common leading bullet/emoji markers
+    t = re.sub(r"^[\s•\-–—►▶▸▪▫📍🚨🔎🔥🚀📢💼✨⚡👉🎯✅📌💻🌐🟢🔵🟡🔴🟣🟠⭐]+", "", t)
+    t = re.sub(r"\s+", " ", t).strip(" -:•|[]")
+    return t[:115]
+
+
 def looks_like_whatsapp_job(text: str, mode: str = "jobs_only") -> tuple[bool, str]:
     """
     Fast deterministic filter separating real job announcements from forum chatter,
-    questions, greetings, or job-seeker self-promotion posts.
+    questions, greetings, affiliate promos, or job-seeker self-promotion posts.
     """
-    clean = (text or "").strip()
-    if len(clean) < 45:
+    clean = _strip_whatsapp_promo_footer(text)
+    if len(clean) < 40:
         return False, "mensagem muito curta"
 
     if SEEKER_SELF_POST_RE.search(clean):
@@ -71,6 +112,9 @@ def looks_like_whatsapp_job(text: str, mode: str = "jobs_only") -> tuple[bool, s
     structure_hits = len(set(m.group(0).lower() for m in STRUCTURE_SIGNAL_RE.finditer(clean)))
     has_apply_way = bool(emails or urls)
 
+    if PROMO_ONLY_RE.search(clean) and not has_apply_way:
+        return False, "anúncio promocional/grupo sem link real de vaga"
+
     if mode == "forum":
         if hiring_hits == 0:
             return False, "sem sinais de vaga em grupo fórum"
@@ -80,9 +124,129 @@ def looks_like_whatsapp_job(text: str, mode: str = "jobs_only") -> tuple[bool, s
             return False, "parece pergunta de fórum"
         return True, "candidata a vaga em fórum"
 
-    if hiring_hits == 0 and not has_apply_way:
-        return False, "mensagem sem sinais de vaga ou link/e-mail"
+    if not has_apply_way:
+        # In jobs_only groups, if a message has a URL that was stripped as promo (chat.whatsapp.com / hotmart / discord)
+        # and no recruiter email or structured job description, discard it!
+        if URL_IN_LINE_RE.search(clean) and structure_hits < 2:
+            return False, "apenas link promocional/comunidade sem link real de vaga"
+        if hiring_hits == 0 or structure_hits < 1:
+            return False, "mensagem sem sinais de vaga ou link/e-mail"
     return True, "vaga em grupo dedicado"
+
+
+def _split_multi_job_digest(
+    group_name: str,
+    clean: str,
+    valid_urls: list[str],
+    track_hint: str,
+) -> list[JobPosting]:
+    """
+    Splits WhatsApp digest messages that list multiple job openings (each with its own title + URL)
+    into individual JobPostings so each role is scored and matched independently.
+    """
+    valid_url_set = set(valid_urls)
+    lines = [ln.strip() for ln in clean.splitlines()]
+    postings: list[JobPosting] = []
+    seen_urls: set[str] = set()
+    header_context = ""
+
+    # Capture optional short digest header (e.g., "5 OPORTUNIDADES JÚNIOR E REMOTAS" or "VAGAS CRESOL")
+    for ln in lines[:4]:
+        if ln and not URL_IN_LINE_RE.search(ln) and not DIGEST_NOISE_LINE_RE.search(ln):
+            header_context = _clean_whatsapp_title(ln)
+            break
+
+    for idx, ln in enumerate(lines):
+        found_urls = [u.rstrip(".,;:)*_") for u in URL_IN_LINE_RE.findall(ln)]
+        job_urls_here = [u for u in found_urls if u in valid_url_set and u not in seen_urls]
+        if not job_urls_here:
+            continue
+
+        # Collect up to 3 preceding non-URL, non-noise lines belonging to this job item
+        ctx_lines: list[str] = []
+        for back in range(idx - 1, max(-1, idx - 5), -1):
+            prev = lines[back]
+            if not prev:
+                if ctx_lines:
+                    break
+                continue
+            if URL_IN_LINE_RE.search(prev):
+                break
+            if DIGEST_NOISE_LINE_RE.search(prev):
+                continue
+            ctx_lines.insert(0, prev)
+
+        # Also check inline text before the URL on the same line (e.g. "Dev Node Jr: https://...")
+        inline_prefix = URL_IN_LINE_RE.sub("", ln).strip(" -:|👉🔗")
+        if inline_prefix and len(inline_prefix) >= 5 and not DIGEST_NOISE_LINE_RE.search(inline_prefix):
+            ctx_lines.append(inline_prefix)
+
+        for u in job_urls_here:
+            seen_urls.add(u)
+            raw_title = ctx_lines[0] if ctx_lines else header_context or u
+            title = _clean_whatsapp_title(raw_title) or "Vaga via WhatsApp"
+            snippet_parts = []
+            if header_context and header_context.lower() not in title.lower():
+                snippet_parts.append(header_context)
+            snippet_parts.extend(ctx_lines)
+            snippet_parts.append(u)
+            desc = "\n".join(snippet_parts).strip()
+
+            msg_hash = hashlib.sha256(f"{group_name}|{u}".encode("utf-8")).hexdigest()[:16]
+            postings.append(
+                JobPosting(
+                    external_id=f"wpp_{msg_hash}",
+                    source=f"whatsapp:{group_name}",
+                    title=title,
+                    company=f"WhatsApp ({group_name})",
+                    location="Brasil / Conforme mensagem",
+                    url=u,
+                    apply_url=u,
+                    recruiter_email="",
+                    requested_email_subject="",
+                    description=desc[:5000],
+                    track_hint=track_hint,
+                    apply_channel=ApplyChannel.EXTERNAL_LINK,
+                )
+            )
+    return postings
+
+
+def parse_whatsapp_job_messages(
+    group_name: str,
+    message_text: str,
+    mode: str = "jobs_only",
+    track_hint: str = "backend",
+    llm: LLMClient | None = None,
+) -> list[JobPosting]:
+    """
+    Parses a WhatsApp message into 0, 1, or N structured JobPostings (automatically splitting
+    multi-job digest posts and stripping affiliate/course sponsor footers).
+    """
+    clean = _strip_whatsapp_promo_footer(message_text)
+    is_candidate, _ = looks_like_whatsapp_job(clean, mode=mode)
+    if not is_candidate:
+        return []
+
+    emails = extract_recruiter_emails(clean)
+    urls = extract_external_apply_urls(clean)
+
+    # Multi-job digest message (2+ distinct real job URLs) -> split into individual postings
+    if len(urls) >= 2 and not emails:
+        split_jobs = _split_multi_job_digest(group_name, clean, urls, track_hint)
+        if split_jobs:
+            return split_jobs
+
+    single = _parse_single_whatsapp_job_message(
+        group_name=group_name,
+        clean=clean,
+        emails=emails,
+        urls=urls,
+        mode=mode,
+        track_hint=track_hint,
+        llm=llm,
+    )
+    return [single] if single else []
 
 
 def parse_whatsapp_job_message(
@@ -92,24 +256,32 @@ def parse_whatsapp_job_message(
     track_hint: str = "backend",
     llm: LLMClient | None = None,
 ) -> JobPosting | None:
-    """
-    Validates whether a WhatsApp group message is a real job posting (using LLM verification
-    for forum groups when configured) and converts it into a structured JobPosting.
-    """
-    is_candidate, _ = looks_like_whatsapp_job(message_text, mode=mode)
-    if not is_candidate:
-        return None
+    """Backward-compatible single-job wrapper over `parse_whatsapp_job_messages`."""
+    items = parse_whatsapp_job_messages(
+        group_name=group_name,
+        message_text=message_text,
+        mode=mode,
+        track_hint=track_hint,
+        llm=llm,
+    )
+    return items[0] if items else None
 
-    clean = message_text.strip()
-    emails = extract_recruiter_emails(clean)
-    urls = extract_external_apply_urls(clean)
+
+def _parse_single_whatsapp_job_message(
+    group_name: str,
+    clean: str,
+    emails: list[str],
+    urls: list[str],
+    mode: str = "jobs_only",
+    track_hint: str = "backend",
+    llm: LLMClient | None = None,
+) -> JobPosting | None:
     requested_subject = extract_requested_subject(clean)
-
     recruiter_email = emails[0] if emails else ""
     apply_url = urls[0] if urls else ""
 
-    lines = [ln.strip(" •-*🔥🚀📢💼✨[]") for ln in clean.splitlines() if len(ln.strip()) >= 6]
-    title = (lines[0] if lines else clean)[:115]
+    lines = [_clean_whatsapp_title(ln) for ln in clean.splitlines() if len(_clean_whatsapp_title(ln)) >= 5]
+    title = (lines[0] if lines else _clean_whatsapp_title(clean))[:115]
     company = f"WhatsApp ({group_name})"
 
     if mode == "forum" and llm is not None and llm.is_available:
@@ -118,13 +290,15 @@ def parse_whatsapp_job_message(
             if not verified.get("is_job_opening"):
                 return None
             if verified.get("title"):
-                title = str(verified["title"]).strip()[:115]
+                title = _clean_whatsapp_title(str(verified["title"]))
             if verified.get("company"):
                 company = str(verified["company"]).strip()[:80]
             if verified.get("recruiter_email") and not recruiter_email:
                 recruiter_email = str(verified["recruiter_email"]).strip().lower()
             if verified.get("apply_url") and not apply_url:
-                apply_url = str(verified["apply_url"]).strip()
+                cand_urls = extract_external_apply_urls(str(verified["apply_url"]))
+                if cand_urls:
+                    apply_url = cand_urls[0]
             if verified.get("requested_email_subject") and not requested_subject:
                 requested_subject = str(verified["requested_email_subject"]).strip()
 
@@ -143,7 +317,7 @@ def parse_whatsapp_job_message(
     return JobPosting(
         external_id=f"wpp_{msg_hash}",
         source=f"whatsapp:{group_name}",
-        title=title,
+        title=title or "Vaga via WhatsApp",
         company=company,
         location="Brasil / Conforme mensagem",
         url=canonical_url,
@@ -395,15 +569,15 @@ class WhatsAppGroupsCollector(BaseCollector):
                     invite_url=matched.get("invite_url", ""),
                 )
                 for msg_text in messages:
-                    jp = parse_whatsapp_job_message(
-                        group_name=matched["name"],
-                        message_text=msg_text,
-                        mode=g_mode,
-                        track_hint=g_track,
-                        llm=self.llm,
+                    postings.extend(
+                        parse_whatsapp_job_messages(
+                            group_name=matched["name"],
+                            message_text=msg_text,
+                            mode=g_mode,
+                            track_hint=g_track,
+                            llm=self.llm,
+                        )
                     )
-                    if jp:
-                        postings.append(jp)
             except Exception as exc:
                 logger.warning("Failed reading WAHA group '%s' (%s): %s", matched["name"], matched["id"], exc)
 
@@ -454,15 +628,15 @@ class WhatsAppGroupsCollector(BaseCollector):
                         try:
                             messages = self._read_group_messages(page, g_name, max_msgs)
                             for msg_text in messages:
-                                jp = parse_whatsapp_job_message(
-                                    group_name=g_name,
-                                    message_text=msg_text,
-                                    mode=g_mode,
-                                    track_hint=g_track,
-                                    llm=self.llm,
+                                postings.extend(
+                                    parse_whatsapp_job_messages(
+                                        group_name=g_name,
+                                        message_text=msg_text,
+                                        mode=g_mode,
+                                        track_hint=g_track,
+                                        llm=self.llm,
+                                    )
                                 )
-                                if jp:
-                                    postings.append(jp)
                         except Exception as exc:
                             logger.warning("Failed reading WhatsApp group '%s': %s", g_name, exc)
 

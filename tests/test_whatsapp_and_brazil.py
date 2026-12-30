@@ -138,3 +138,57 @@ def test_waha_group_matching_by_name_and_chat_id():
 
     m4 = match_waha_group({"name": "Meu Canal", "invite_url": "https://whatsapp.com/channel/0029VaAbCdEf123"}, waha_groups)
     assert m4 is not None and _extract_channel_invite_code(m4["invite_url"]) == "0029VaAbCdEf123"
+
+
+def test_whatsapp_strips_affiliate_footer_and_rejects_promo_links():
+    from vaga_agent.collectors.whatsapp_groups import parse_whatsapp_job_messages
+
+    # Pure hardware/WhatsApp-group promo -> must be discarded!
+    promo_msg = "🚨 *Para de pagar caro em peça de PC!* Entre no grupo: https://chat.whatsapp.com/Fp0qOZeHJIlEhMmLoZqbrD"
+    assert parse_whatsapp_job_messages("Vagas Tech", promo_msg, mode="jobs_only") == []
+
+    # Course promo with Hotmart affiliate link -> must be discarded!
+    course_msg = (
+        "*🚨APRENDA PROGRAMAR DO ZERO*\n"
+        "*⚠️ PROMOÇÃO EXCLUSIVA POR TEMPO LIMITADO!*\n"
+        "*💥 90% OFF* De R$100 por apenas R$9\n"
+        "👉 https://go.hotmart.com/H102932045H"
+    )
+    assert parse_whatsapp_job_messages("Comuna", course_msg, mode="jobs_only") == []
+
+    # Real job post with an appended Hotmart affiliate footer -> keeps job & real link, drops Hotmart!
+    mixed_msg = (
+        "*📍Engenheiro(a) de Software Júnior (Python/Node.js e IA)* @all\n"
+        "Modelo: 100% Remoto | CLT\n"
+        "Inscreva-se: https://empresa.gupy.io/jobs/123456\n"
+        "______________\n"
+        "*🚨APRENDA PROGRAMAR DO ZERO* 90% OFF\n"
+        "👉 https://go.hotmart.com/Y95332081F"
+    )
+    items = parse_whatsapp_job_messages("Vagas Tech", mixed_msg, mode="jobs_only")
+    assert len(items) == 1
+    assert items[0].apply_url == "https://empresa.gupy.io/jobs/123456"
+    assert "hotmart" not in items[0].description.lower()
+    assert items[0].title == "Engenheiro(a) de Software Júnior (Python/Node.js e IA)"
+
+
+def test_whatsapp_splits_multi_job_digest_and_ignores_discord_invite():
+    from vaga_agent.collectors.whatsapp_groups import parse_whatsapp_job_messages
+
+    digest = (
+        "Segue as vagas de hoje\n\n"
+        "Postamos muito mais vagas de T.I. DIARIAMENTE em nosso Discord: https://discord.gg/kHcNNKbJyw\n\n"
+        "ESTAGIO | FRONT END E FULL STACK\n"
+        "https://trilhadev.com.br/vaga/estagio-front-end-e-full-stack-agx-software\n\n"
+        "Desenvolvedor(a) Backend Javascript (Node.js) Jr\n"
+        "https://trilhadev.com.br/vaga/desenvolvedor-a-backend-javascript-node-js-jr-omni\n\n"
+        "Staff Software Engineer\n"
+        "https://br.linkedin.com/jobs/view/staff-software-engineer-4498726774"
+    )
+    items = parse_whatsapp_job_messages("Vagas T.I.", digest, mode="jobs_only")
+    assert len(items) == 3
+    assert all("discord.gg" not in j.apply_url for j in items)
+    assert items[0].title == "ESTAGIO | FRONT END E FULL STACK"
+    assert items[0].apply_url.startswith("https://trilhadev.com.br/vaga/estagio")
+    assert items[1].title == "Desenvolvedor(a) Backend Javascript (Node.js) Jr"
+    assert items[2].title == "Staff Software Engineer"

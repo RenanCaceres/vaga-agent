@@ -155,17 +155,72 @@ def extract_recruiter_emails(text: str) -> list[str]:
     return found
 
 
+NON_JOB_URL_FRAGMENTS = (
+    "linkedin.com/in/",
+    "linkedin.com/company/",
+    "linkedin.com/feed/hashtag",
+    "chat.whatsapp.com/",
+    "whatsapp.com/channel/",
+    "discord.gg/",
+    "discord.com/invite/",
+    "go.hotmart.com/",
+    "pay.hotmart.com/",
+    "hotmart.com/",
+    "kiwify.com.br/",
+    "eduzz.com/",
+    "youtube.com/",
+    "youtu.be/",
+    "tiktok.com/",
+    "twitch.tv/",
+    "instagram.com/",
+    "t.me/+",
+    "iuricode.com/grupo",
+)
+
+PREFERRED_ATS_URL_HINTS = (
+    "gupy.io",
+    "greenhouse.io",
+    "lever.co",
+    "jobs.ashbyhq.com",
+    "linkedin.com/jobs",
+    "solides.com.br",
+    "abler.com.br",
+    "trilhadev.com.br",
+    "vagas.com.br",
+    "quickin.io",
+    "inhire.app",
+    "kenoby.com",
+    "pandape.",
+    "burh.com.br",
+    "catho.com.br",
+    "infojobs.com.br",
+    "trabalhabrasil.com.br",
+    "programathor.com.br",
+    "geekhunter.com.br",
+    "coodesh.com",
+    "remotar.com.br",
+    "workdayjobs.com",
+    "carreiras.",
+    "careers.",
+    "/vaga/",
+    "/vagas/",
+    "/jobs/",
+)
+
+
 def extract_external_apply_urls(text: str, source_url: str = "") -> list[str]:
     urls: list[str] = []
     for raw in URL_RE.findall(text or ""):
-        u = raw.rstrip(".,;:)")
+        u = raw.rstrip(".,;:)*_")
         low = u.lower()
         if source_url and low == source_url.lower():
             continue
-        if any(skip in low for skip in ("linkedin.com/in/", "linkedin.com/company/", "linkedin.com/feed/hashtag", "github.com/renancaceres")):
+        if any(skip in low for skip in NON_JOB_URL_FRAGMENTS):
             continue
         if u not in urls:
             urls.append(u)
+    # Sort preferred ATS / job-board URLs first while preserving original relative order
+    urls.sort(key=lambda u: 0 if any(h in u.lower() for h in PREFERRED_ATS_URL_HINTS) else 1)
     return urls
 
 
