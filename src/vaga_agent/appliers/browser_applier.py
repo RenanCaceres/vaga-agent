@@ -949,8 +949,8 @@ class BrowserApplier:
             if mid:
                 self.db.set_question_telegram_message_id(qid, mid)
 
-        # Secondary backup channel: Gmail email reply (#Q<id>)
-        if not self.settings.dry_run:
+        # Secondary backup channel: Gmail email reply (#Q<id>) — only if NOTIFY_VIA_EMAIL=true
+        if not self.settings.dry_run and self.settings.notify_via_email:
             self.email.send_pending_question_email(
                 question_id=qid,
                 job_title=job_row["title"],
@@ -1106,7 +1106,7 @@ class BrowserApplier:
 
     def _notify_human_pause(self, job_row: dict[str, Any], apply_url: str, reason: str, pdf_path: str) -> None:
         job_id = int(job_row["id"])
-        if not self.settings.dry_run:
+        if not self.settings.dry_run and self.settings.notify_via_email:
             self.email.send_human_action_alert(
                 job_title=job_row["title"],
                 company=job_row["company"],
@@ -1122,6 +1122,11 @@ class BrowserApplier:
                 job_url=apply_url,
                 reason=reason,
             )
+            if pdf_path and Path(pdf_path).exists():
+                self.telegram.send_document(
+                    pdf_path,
+                    caption=f"📄 Currículo sob medida para #{job_id} ({job_row['title'][:65]})",
+                )
 
     @staticmethod
     def _parse_contract(raw: str | None) -> ContractType:

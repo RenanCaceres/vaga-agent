@@ -70,6 +70,31 @@ class TelegramService:
     def send_text(self, text: str) -> bool:
         return self.send_text_with_id(text) is not None
 
+    def send_document(self, file_path: str, caption: str = "") -> bool:
+        """Sends a file (e.g., tailored 1-page resume PDF) directly to Telegram so Gmail inbox stays clean."""
+        if not self.is_configured or not file_path:
+            return False
+        from pathlib import Path
+
+        p = Path(file_path)
+        if not p.exists():
+            return False
+        url = f"https://api.telegram.org/bot{self.settings.telegram_bot_token}/sendDocument"
+        try:
+            with open(p, "rb") as fh, httpx.Client(timeout=25.0) as client:
+                resp = client.post(
+                    url,
+                    data={"chat_id": self.settings.telegram_chat_id, "caption": caption[:900]},
+                    files={"document": (p.name, fh, "application/pdf")},
+                )
+                if resp.status_code != 200:
+                    logger.warning("Telegram send_document failed (HTTP %d): %s", resp.status_code, resp.text[:200])
+                    return False
+            return True
+        except Exception as exc:
+            logger.warning("Telegram send_document failed: %s", exc)
+            return False
+
     def _answer_callback_query(self, callback_query_id: str, text: str = "") -> None:
         if not self.is_configured or not callback_query_id:
             return

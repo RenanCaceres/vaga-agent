@@ -75,6 +75,9 @@ class Settings:
     # Optional Telegram
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
+    # When False (default when Telegram is configured), ALL agent alerts, Q&A prompts and daily reports
+    # go exclusively to Telegram so your Gmail inbox stays clean (Gmail is still used for recruiter emails!).
+    notify_via_email: bool = False
 
     # Optional WAHA (reuses an existing WhatsApp HTTP API container in read-only mode)
     waha_base_url: str = ""
@@ -187,6 +190,10 @@ def load_settings(root_dir: Path | None = None) -> Settings:
         jooble_api_key=os.getenv("JOOBLE_API_KEY", "").strip(),
         telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
         telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", "").strip(),
+        notify_via_email=_as_bool(
+            os.getenv("NOTIFY_VIA_EMAIL"),
+            default=not bool(os.getenv("TELEGRAM_BOT_TOKEN", "").strip() and os.getenv("TELEGRAM_CHAT_ID", "").strip()),
+        ),
         waha_base_url=os.getenv("WAHA_BASE_URL", "").strip().rstrip("/"),
         waha_api_key=os.getenv("WAHA_API_KEY", "").strip(),
         waha_session=os.getenv("WAHA_SESSION", "default").strip() or "default",

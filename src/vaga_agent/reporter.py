@@ -127,7 +127,7 @@ class DailyReporter:
 
     def send_daily_report(self, day_iso: str | None = None) -> dict[str, Any]:
         rep = self.build_report(day_iso=day_iso)
-        if self.email.is_configured:
+        if self.email.is_configured and self.settings.notify_via_email:
             self.email.send_daily_report_email(rep["subject"], rep["html"], rep["plain"])
         if self.telegram and self.telegram.is_configured:
             self.telegram.send_text(rep["plain"])
