@@ -132,6 +132,59 @@ def extract_question_id(subject: str, body: str = "") -> int | None:
     return None
 
 
+# Third-party / referral / conditional-negative follow-up fields where the candidate's own
+# personal data (name/email/phone) MUST NEVER be filled!
+THIRD_PARTY_OR_CONDITIONAL_PATTERNS = (
+    "te indicou",
+    "quem indicou",
+    "quem te indicou",
+    "pessoa que indicou",
+    "pessoa que te indicou",
+    "email corporativo",
+    "e mail corporativo",
+    "do indicador",
+    "da indicacao",
+    "grau de relacao",
+    "nome do parente",
+    "nome do familiar",
+    "qual parentesco",
+    "qual o parentesco",
+    "do colaborador",
+    "da pessoa que",
+    "nome da mae",
+    "nome do pai",
+    "contato de emergencia",
+    "nome do gestor",
+    "email do gestor",
+    "qual deficiencia",
+    "qual a deficiencia",
+    "tipo de deficiencia",
+    "numero do cid",
+    "codigo cid",
+    "laudo medico",
+    "ex colaborador",
+    "ex funcionario",
+)
+
+
+def is_third_party_or_conditional_followup(norm_question: str) -> bool:
+    """
+    Returns True when a form field asks for someone else's data (referrer/relative/manager/emergency contact)
+    or is a conditional 'Se sim, ...' follow-up to a 'Não' question — MUST stay blank!
+    """
+    q = (norm_question or "").strip()
+    if not q:
+        return False
+    if any(p in q for p in THIRD_PARTY_OR_CONDITIONAL_PATTERNS):
+        return True
+    # Conditional follow-up starting with "Se sim" / "Caso sim" / "Caso positivo" / "If yes"
+    if re.match(r"^(?:se\s+sim|caso\s+sim|caso\s+positivo|em\s+caso\s+positivo|if\s+yes)\b", q):
+        # Allow positive facts explicitly owned by candidate (like certifications)
+        if not any(pos in q for pos in ("certificac", "curso", "idioma", "ingles", "habilitac", "cnh")):
+            return True
+    return False
+
+
 class QAManager:
     """
     Human-in-the-Loop Q&A Engine:
@@ -157,6 +210,11 @@ class QAManager:
     ) -> str | None:
         norm = normalize_question(question_text)
         if not norm:
+            return None
+
+        # 0. SAFETY GUARD: NEVER fill candidate's own email/name/phone into a referral, relative,
+        # manager, emergency-contact, or conditional "Se sim, informe..." follow-up field!
+        if is_third_party_or_conditional_followup(norm):
             return None
 
         # 1. Exact or high-similarity match against previously learned answers in SQLite

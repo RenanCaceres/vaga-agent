@@ -17,7 +17,13 @@ from ..config import Settings
 from ..database import Database
 from ..email_service import EmailService
 from ..models import ContractType, JobStatus, WorkMode
-from ..qa_manager import QAManager, clean_question_label, match_options_from_answer
+from ..qa_manager import (
+    QAManager,
+    clean_question_label,
+    is_third_party_or_conditional_followup,
+    match_options_from_answer,
+    normalize_question,
+)
 from ..telegram_service import TelegramService
 
 logger = logging.getLogger(__name__)
@@ -995,6 +1001,8 @@ class BrowserApplier:
                     continue
                 low_lbl = label.lower()
                 if any(skip in low_lbl for skip in ("buscar", "pesquisar", "search", "filtrar", "phonecountry")):
+                    continue
+                if is_third_party_or_conditional_followup(normalize_question(label)):
                     continue
 
                 is_optional = "opcional" in low_lbl or "optional" in low_lbl

@@ -153,12 +153,19 @@ def test_companion_backstage_prepare_autofill_and_mark_applied(tmp_path: Path):
                 {"id": "q1", "label": "Sobrenome *"},
                 {"id": "q2", "label": "Nome de preferência"},
                 {"id": "q3", "label": "Primeiro nome *"},
+                {"id": "q4", "label": "Se sim, informe o e-mail corporativo da pessoa que te indicou!"},
+                {"id": "q5", "label": "Qual seu grau de relação com a pessoa que te indicou?"},
+                {"id": "q6", "label": "Se sim, informe o nome do colaborador que te indicou"},
             ]
         }
     )
     assert ans["answers"]["q1"] == "Cáceres Anselmo"
     assert "q2" not in ans["answers"]
     assert ans["answers"]["q3"] == "Renan"
+    # SAFETY: NEVER fill candidate's own email/name into referral / third-party / conditional 'Se sim' fields!
+    assert "q4" not in ans["answers"]
+    assert "q5" not in ans["answers"]
+    assert "q6" not in ans["answers"]
     pdf_bytes = base64.b64decode(prep["resume"]["pdf_base64"])
     assert pdf_bytes.startswith(b"%PDF")
 

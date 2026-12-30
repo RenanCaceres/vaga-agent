@@ -345,11 +345,60 @@
     return clean(el.getAttribute("placeholder") || el.getAttribute("name") || "");
   }
 
+  function isThirdPartyOrConditionalField(normLabel) {
+    const q = String(normLabel || "").trim();
+    if (!q) return false;
+    const blocked = [
+      "te indicou",
+      "quem indicou",
+      "quem te indicou",
+      "pessoa que indicou",
+      "pessoa que te indicou",
+      "email corporativo",
+      "e-mail corporativo",
+      "do indicador",
+      "da indicacao",
+      "grau de relacao",
+      "nome do parente",
+      "nome do familiar",
+      "qual parentesco",
+      "qual o parentesco",
+      "do colaborador",
+      "da pessoa que",
+      "nome da mae",
+      "nome do pai",
+      "contato de emergencia",
+      "nome do gestor",
+      "email do gestor",
+      "qual deficiencia",
+      "qual a deficiencia",
+      "tipo de deficiencia",
+      "numero do cid",
+      "codigo cid",
+      "ex colaborador",
+      "ex-colaborador",
+      "ex funcionario",
+      "ex-funcionario",
+    ];
+    if (blocked.some((b) => q.includes(b))) return true;
+    if (/^(se sim|caso sim|caso positivo|em caso positivo|if yes)\b/.test(q)) {
+      if (!/(certificac|curso|idioma|ingles|habilitac|cnh)/.test(q)) return true;
+    }
+    return false;
+  }
+
   function matchDirectProfileValue(label, el, profile) {
     const low = normText(`${label} ${el.name || ""} ${el.id || ""} ${el.placeholder || ""}`);
     const type = (el.type || "").toLowerCase();
 
-    if (low.includes("phonecountry") || low.includes("buscar") || low.includes("pesquisar") || low.includes("search")) {
+    if (
+      low.includes("phonecountry") ||
+      low.includes("buscar") ||
+      low.includes("pesquisar") ||
+      low.includes("search") ||
+      isThirdPartyOrConditionalField(normText(label)) ||
+      isThirdPartyOrConditionalField(low)
+    ) {
       return null;
     }
     if (low.includes("cpf")) {
@@ -627,7 +676,9 @@
         lowSkip.includes("preferred name") ||
         lowSkip.includes("preferred_name") ||
         lowSkip.includes("nome social") ||
-        lowSkip.includes("apelido")
+        lowSkip.includes("apelido") ||
+        isThirdPartyOrConditionalField(normText(label)) ||
+        isThirdPartyOrConditionalField(lowSkip)
       ) {
         return;
       }
