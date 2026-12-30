@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from typing import Any
+from urllib.parse import urlparse
 
 from .config import Settings
 from .llm_client import LLMClient
@@ -76,6 +77,25 @@ TECH_TITLE_OVERRIDE_PATTERN = re.compile(
     r"dados|data|bi|business\s+intelligence|analytics|banco\s+de\s+dados|sql|python|node\.?js|java|c#|\.net|"
     r"ia|intelig[eê]ncia\s+artificial|machine\s+learning|ti|t\.i\.|tecnologia|sistemas|devops|cloud|qa|suporte\s+t[eé]cnico)\b",
     re.IGNORECASE,
+)
+
+# Distant Brazilian cities/states in URLs or live pages that cannot be attended Presencial/Híbrido from Cornélio Procópio/Londrina/Cambé
+DISTANT_BR_CITY_URL_PATTERN = re.compile(
+    r"(?:em[\-_]|\b)(rio[\s\-_](?:de[\s\-_])?janeiro|sao[\s\-_]paulo|curitiba|belo[\s\-_]horizonte|"
+    r"porto[\s\-_]alegre|florianopolis|campinas|maringa|manaus|recife|salvador|fortaleza|"
+    r"brasilia|goiania|sorocaba|joinville|blumenau|vitoria|guarulhos|osasco|barueri|niteroi)(?:[\-_]|\b)",
+    re.IGNORECASE,
+)
+
+CLOSED_JOB_PAGE_SIGNALS = (
+    "vaga encerrada",
+    "inscrições encerradas",
+    "esta vaga não está mais disponível",
+    "esta vaga foi encerrada",
+    "vaga expirada",
+    "vaga não encontrada",
+    "página não encontrada",
+    "esta oportunidade foi encerrada",
 )
 
 BRAZIL_SIGNAL_PATTERN = re.compile(
@@ -260,11 +280,86 @@ def extract_requested_subject(text: str) -> str:
 
 
 class JobMatcher:
-    def __init__(self, settings: Settings, llm: LLMClient | None = None) -> None:
+    def __init__(self, settings: Settings, llm: LLMClient | None = None, db: Any | None = None) -> None:
         self.settings = settings
         self.llm = llm or LLMClient(settings)
+        self.db = db
         self.qa_bank = settings.load_qa_bank()
         self.master_profile = settings.load_master_profile()
+
+    def _get_learned_rules(self, rule_type: str) -> list[str]:
+        if self.db is None:
+            return []
+        try:
+            return [str(r["rule_value"]).strip() for r in self.db.list_learned_rules(rule_type)]
+        except Exception:
+            return []
+
+    def check_live_page_disqualification(
+        self,
+        page_text: str,
+        page_url: str,
+        job_title: str = "",
+    ) -> tuple[JobStatus | None, str]:
+        """
+        Re-validates eligibility on the ACTUAL loaded job webpage BEFORE clicking buttons or
+        alerting the user for human action (catches Presencial/Híbrido in distant cities like RJ/SP,
+        closed vacancies, PJ-only, exclusive PCD, and dynamically learned rejection rules).
+        """
+        low_text = (page_text or "").lower()
+        norm_page = _strip_accents(f"{job_title}\n{page_url}\n{page_text[:6000]}").lower()
+
+        if any(sig in low_text for sig in CLOSED_JOB_PAGE_SIGNALS):
+            return JobStatus.REJECTED, "Vaga encerrada ou indisponível na página do portal."
+
+        # Check learned skip_domain rules
+        host = (urlparse(page_url).netloc or "").lower().removeprefix("www.")
+        for skip_dom in self._get_learned_rules("skip_domain"):
+            if skip_dom.lower() in host:
+                return JobStatus.REJECTED, f"Domínio ignorado por regra aprendida ({skip_dom})."
+
+        # Check exclusive PCD on live page
+        if not self.qa_bank.get("candidate_rules", {}).get("is_pcd", False):
+            if EXCLUSIVE_PCD_PATTERN.search(f"{job_title}\n{page_text[:1200]}"):
+                return JobStatus.REJECTED, "Página da vaga indica vaga afirmativa exclusiva para PCD."
+
+        # Check live page work mode (Hybrid / Presencial) against allowed local region!
+        # Inspect header/summary (first 1800 chars) so "Outras vagas similares" sidebar doesn't pollute mode!
+        header_text = page_text[:1800]
+        header_norm = _strip_accents(f"{job_title}\n{page_url}\n{header_text}").lower()
+        live_mode = self._detect_work_mode(header_text)
+        only_local_onsite = self.qa_bank.get("candidate_rules", {}).get("only_local_onsite", True)
+
+        if live_mode == WorkMode.HYBRID and not self._is_within_hybrid_50km(header_norm):
+            return (
+                JobStatus.REJECTED,
+                "Página ao vivo confirmou vaga Híbrida fora da região permitida (Cornélio Procópio ≤ 50 km, Londrina, Cambé).",
+            )
+        if live_mode == WorkMode.ONSITE and only_local_onsite and not self._is_within_hybrid_50km(header_norm):
+            return (
+                JobStatus.REJECTED,
+                "Página ao vivo confirmou vaga Presencial fora da região permitida (Cornélio Procópio ≤ 50 km, Londrina, Cambé).",
+            )
+
+        # Check learned reject_location rules on live non-remote page
+        if live_mode != WorkMode.REMOTE:
+            for bad_loc in self._get_learned_rules("reject_location"):
+                loc_norm = _strip_accents(bad_loc).lower()
+                if loc_norm and re.search(rf"(?<![a-z0-9]){re.escape(loc_norm)}(?![a-z0-9])", header_norm):
+                    if not self._is_within_hybrid_50km(header_norm):
+                        return (
+                            JobStatus.REJECTED,
+                            f"Página ao vivo indica localização presencial/híbrida bloqueada ({bad_loc.title()}).",
+                        )
+
+        # Check PJ-only revealed only on the full page -> move safely to PJ_MANUAL_REVIEW!
+        has_pj = bool(PJ_PATTERN.search(header_text))
+        has_clt = bool(CLT_PATTERN.search(header_text))
+        has_intern = bool(INTERN_PATTERN.search(header_text))
+        if has_pj and not has_clt and not has_intern and not self.qa_bank.get("candidate_rules", {}).get("apply_pj_automatically", False):
+            return JobStatus.PJ_MANUAL_REVIEW, "Página ao vivo confirmou contratação PJ — separada para sua análise manual."
+
+        return None, ""
 
     def evaluate(self, job: JobPosting) -> tuple[MatchEvaluation, JobStatus]:
         full_text = f"{job.title}\n{job.company}\n{job.location}\n{job.description}"
@@ -361,12 +456,51 @@ class JobMatcher:
             )
             return ev, JobStatus.REJECTED
 
-        # 3. Contract type, work mode & strict 50 km Hybrid guardrail!
+        # 2.8 Check dynamically learned rules from SQLite `learned_rules` (skip_domain / reject_keyword)
+        url_host = (urlparse(apply_url or job.url).netloc or "").lower().removeprefix("www.")
+        for skip_dom in self._get_learned_rules("skip_domain"):
+            if skip_dom.lower() in url_host:
+                ev = MatchEvaluation(
+                    eligible=False,
+                    match_score=10,
+                    priority=5,
+                    track=self._pick_track(norm_text, job.track_hint)[0],
+                    contract_type=ContractType.UNKNOWN,
+                    work_mode=self._detect_work_mode(full_text),
+                    apply_channel=channel,
+                    recruiter_email=recruiter_email,
+                    apply_url=apply_url,
+                    requested_email_subject=requested_subject,
+                    reason=f"Domínio ignorado por regra aprendida no seu feedback ({skip_dom}).",
+                )
+                return ev, JobStatus.REJECTED
+
+        for bad_kw in self._get_learned_rules("reject_keyword"):
+            kw_norm = _strip_accents(bad_kw).lower()
+            if kw_norm and kw_norm in title_norm:
+                ev = MatchEvaluation(
+                    eligible=False,
+                    match_score=12,
+                    priority=5,
+                    track=self._pick_track(norm_text, job.track_hint)[0],
+                    contract_type=ContractType.UNKNOWN,
+                    work_mode=self._detect_work_mode(full_text),
+                    apply_channel=channel,
+                    recruiter_email=recruiter_email,
+                    apply_url=apply_url,
+                    requested_email_subject=requested_subject,
+                    reason=f"Palavra-chave bloqueada no título por regra aprendida ({bad_kw}).",
+                )
+                return ev, JobStatus.REJECTED
+
+        # 3. Contract type, work mode & strict 50 km Hybrid + Local Presencial guardrail!
         has_pj = bool(PJ_PATTERN.search(full_text))
         has_clt = bool(CLT_PATTERN.search(full_text))
         work_mode = self._detect_work_mode(full_text)
+        only_local_onsite = self.qa_bank.get("candidate_rules", {}).get("only_local_onsite", True)
+        url_and_text_norm = _strip_accents(f"{full_text}\n{apply_url}\n{job.url}").lower()
 
-        if work_mode == WorkMode.HYBRID and not self._is_within_hybrid_50km(norm_text):
+        if work_mode == WorkMode.HYBRID and not self._is_within_hybrid_50km(url_and_text_norm):
             allowed_cities = ", ".join(self._hybrid_allowed_cities()[:4])
             ev = MatchEvaluation(
                 eligible=False,
@@ -382,6 +516,59 @@ class JobMatcher:
                 reason=f"Vaga Híbrida fora da região permitida (raio 50 km / {allowed_cities}).",
             )
             return ev, JobStatus.REJECTED
+
+        if work_mode == WorkMode.ONSITE and only_local_onsite and not self._is_within_hybrid_50km(url_and_text_norm):
+            allowed_cities = ", ".join(self._hybrid_allowed_cities()[:4])
+            ev = MatchEvaluation(
+                eligible=False,
+                match_score=15,
+                priority=5,
+                track=self._pick_track(norm_text, job.track_hint)[0],
+                contract_type=ContractType.INTERNSHIP if is_intern else ContractType.UNKNOWN,
+                work_mode=work_mode,
+                apply_channel=channel,
+                recruiter_email=recruiter_email,
+                apply_url=apply_url,
+                requested_email_subject=requested_subject,
+                reason=f"Vaga Presencial fora da região permitida (raio 50 km / {allowed_cities}).",
+            )
+            return ev, JobStatus.REJECTED
+
+        # If work mode wasn't explicitly stated as Remote, check distant city in URL slug (e.g., `em-rio-janeiro`) or learned reject_location
+        if work_mode != WorkMode.REMOTE and only_local_onsite and not self._is_within_hybrid_50km(url_and_text_norm):
+            distant_url_match = DISTANT_BR_CITY_URL_PATTERN.search(f"{apply_url}\n{job.url}")
+            if distant_url_match:
+                ev = MatchEvaluation(
+                    eligible=False,
+                    match_score=15,
+                    priority=5,
+                    track=self._pick_track(norm_text, job.track_hint)[0],
+                    contract_type=ContractType.INTERNSHIP if is_intern else ContractType.UNKNOWN,
+                    work_mode=WorkMode.ONSITE,
+                    apply_channel=channel,
+                    recruiter_email=recruiter_email,
+                    apply_url=apply_url,
+                    requested_email_subject=requested_subject,
+                    reason=f"Vaga local em outra cidade ({distant_url_match.group(1)}) sem indicação de trabalho remoto.",
+                )
+                return ev, JobStatus.REJECTED
+            for bad_loc in self._get_learned_rules("reject_location"):
+                loc_norm = _strip_accents(bad_loc).lower()
+                if loc_norm and re.search(rf"(?<![a-z0-9]){re.escape(loc_norm)}(?![a-z0-9])", url_and_text_norm):
+                    ev = MatchEvaluation(
+                        eligible=False,
+                        match_score=15,
+                        priority=5,
+                        track=self._pick_track(norm_text, job.track_hint)[0],
+                        contract_type=ContractType.INTERNSHIP if is_intern else ContractType.UNKNOWN,
+                        work_mode=work_mode,
+                        apply_channel=channel,
+                        recruiter_email=recruiter_email,
+                        apply_url=apply_url,
+                        requested_email_subject=requested_subject,
+                        reason=f"Localização presencial/híbrida bloqueada por regra aprendida ({bad_loc.title()}).",
+                    )
+                    return ev, JobStatus.REJECTED
 
         salary_cfg = self.qa_bank.get("salary_expectations", {})
         is_pj_only = False

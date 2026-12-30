@@ -59,6 +59,8 @@ class DailyReporter:
             if r["status"] in {JobStatus.WAITING_HUMAN.value, JobStatus.ERROR.value, JobStatus.READY_TO_APPLY.value}
         ]
         qa_jobs = self.db.list_open_questions()
+        improvements = self.db.list_recent_improvements(limit=15, day_prefix=day_prefix, tz_name=self.settings.timezone)
+        learned_rules = self.db.list_learned_rules()
 
         mode_label = "SIMULAÇÃO (DRY_RUN)" if self.settings.dry_run else "PRODUÇÃO 24/7"
         tpl = self.jinja.get_template("daily_report.html")
@@ -69,6 +71,8 @@ class DailyReporter:
             pj_jobs=pj_jobs,
             human_jobs=human_jobs,
             qa_jobs=qa_jobs,
+            improvements=improvements,
+            learned_rules=learned_rules,
             total_discovered=len(rows),
         )
 
@@ -93,6 +97,11 @@ class DailyReporter:
             plain_lines.append("\n=== PERGUNTAS PENDENTES (#Q) ===")
             for q in qa_jobs:
                 plain_lines.append(f"- #Q{q.id} ({q.company}): {q.question_text}")
+        if improvements:
+            plain_lines.append("\n=== 🧠 MELHORIAS DO AGENTE (FEEDBACKS DE HOJE) ===")
+            for imp in improvements:
+                tag = "ERRO DO AGENTE" if imp["was_agent_error"] else "EXTERNO"
+                plain_lines.append(f"- #F{imp['id']} [{tag}] {imp['job_title']}: {imp['improvement_applied']}")
 
         plain_text = "\n".join(plain_lines)
         report_file = self.settings.data_dir / f"report_{day_prefix}.html"

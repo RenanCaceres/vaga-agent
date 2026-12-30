@@ -9,21 +9,24 @@ import httpx
 from .browser_lock import is_manual_control_active, set_manual_control
 from .config import Settings
 from .database import Database
+from .models import JobStatus
 from .qa_manager import QAManager
 
 logger = logging.getLogger(__name__)
 
-TAG_PREFIX_RE = re.compile(r"^\s*#?Q(\d+)\s*[:\-–—]?\s*(.+)$", re.IGNORECASE | re.DOTALL)
+TAG_Q_PREFIX_RE = re.compile(r"^\s*#?Q(\d+)\s*[:\-–—]?\s*(.+)$", re.IGNORECASE | re.DOTALL)
+TAG_F_PREFIX_RE = re.compile(r"^\s*#?F(\d+)\s*[:\-–—]?\s*(.+)$", re.IGNORECASE | re.DOTALL)
 
 
 class TelegramService:
     """
     Bidirectional Telegram bot service:
     - Real-time alerts (PJ review, CAPTCHA pause, daily summary, applied confirmations)
-    - Interactive Q&A loop: asks unknown Gupy/portal questions right in Telegram (with options!),
-      polls your replies (swipe-to-reply, `#Q<id> resposta`, or direct reply when 1 question is open),
-      persists learned answers in SQLite `qa_learned`, and unlocks paused applications automatically!
-    - Remote control commands from your phone: `/status`, `/perguntas`, `/pausar`, `/retomar`.
+    - Human-action interactive inline buttons: `✅ Deu certo (Aplicada)` and `❌ Não deu certo`
+      (which prompts for justification, diagnoses whether it was an agent error, applies live
+      self-improvement rules in SQLite, and notifies the user immediately + in the Daily Report!)
+    - Interactive Q&A loop for Gupy/portal custom questions (`#Q<id>`) with permanent SQLite memory
+    - Remote control commands from phone: `/status`, `/perguntas`, `/melhorias`, `/pausar`, `/retomar`.
     """
 
     def __init__(self, settings: Settings) -> None:
@@ -33,7 +36,12 @@ class TelegramService:
     def is_configured(self) -> bool:
         return bool(self.settings.telegram_bot_token and self.settings.telegram_chat_id)
 
-    def send_text_with_id(self, text: str, reply_to_message_id: int | None = None) -> int | None:
+    def send_text_with_id(
+        self,
+        text: str,
+        reply_to_message_id: int | None = None,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> int | None:
         if not self.is_configured:
             return None
         url = f"https://api.telegram.org/bot{self.settings.telegram_bot_token}/sendMessage"
@@ -44,6 +52,8 @@ class TelegramService:
         }
         if reply_to_message_id:
             payload["reply_to_message_id"] = int(reply_to_message_id)
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
         try:
             with httpx.Client(timeout=15.0) as client:
                 resp = client.post(url, json=payload)
@@ -58,6 +68,60 @@ class TelegramService:
 
     def send_text(self, text: str) -> bool:
         return self.send_text_with_id(text) is not None
+
+    def _answer_callback_query(self, callback_query_id: str, text: str = "") -> None:
+        if not self.is_configured or not callback_query_id:
+            return
+        url = f"https://api.telegram.org/bot{self.settings.telegram_bot_token}/answerCallbackQuery"
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                client.post(url, json={"callback_query_id": callback_query_id, "text": text[:180]})
+        except Exception:
+            pass
+
+    def _clear_inline_keyboard(self, message_id: int) -> None:
+        if not self.is_configured or not message_id:
+            return
+        url = f"https://api.telegram.org/bot{self.settings.telegram_bot_token}/editMessageReplyMarkup"
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                client.post(
+                    url,
+                    json={
+                        "chat_id": self.settings.telegram_chat_id,
+                        "message_id": int(message_id),
+                        "reply_markup": {"inline_keyboard": []},
+                    },
+                )
+        except Exception:
+            pass
+
+    def send_human_action_prompt(
+        self,
+        job_id: int,
+        job_title: str,
+        company: str,
+        job_url: str,
+        reason: str,
+    ) -> int | None:
+        """Sends a human-action alert with two inline buttons: `✅ Deu certo (Aplicada)` and `❌ Não deu certo`."""
+        text = (
+            f"⏸️ Ação humana necessária (#{job_id}): {job_title} ({company})\n"
+            f"Motivo: {reason}\n"
+            f"Link: {job_url}\n\n"
+            f"💡 Abra o link no navegador OU assuma o noVNC sem a IA mexer:\n"
+            f"docker exec -it vaga-agent-24x7 vaga-agent open-novnc --job-id {job_id}\n\n"
+            "👇 Depois me diga aqui embaixo se deu certo ou não:"
+        )
+        keyboard = {
+            "inline_keyboard": [
+                [
+                    {"text": "✅ Deu certo (Aplicada)", "callback_data": f"human_ok:{job_id}"},
+                    {"text": "❌ Não deu certo", "callback_data": f"human_fail:{job_id}"},
+                ]
+            ]
+        }
+        return self.send_text_with_id(text, reply_markup=keyboard)
 
     def send_question_prompt(
         self,
@@ -88,10 +152,19 @@ class TelegramService:
         )
         return self.send_text_with_id("\n".join(lines))
 
-    def poll_qa_replies(self, db: Database, qa: QAManager) -> list[dict[str, Any]]:
+    def poll_qa_replies(
+        self,
+        db: Database,
+        qa: QAManager,
+        feedback_analyzer: Any | None = None,
+    ) -> list[dict[str, Any]]:
         """
-        Polls Telegram Bot API `getUpdates` (strictly for the configured chat_id) to capture
-        user replies to open #Q questions and handle `/status`, `/perguntas`, `/pausar`, `/retomar`.
+        Polls Telegram Bot API `getUpdates` for BOTH `message` and `callback_query` (strictly
+        for the configured chat_id):
+        - Handles `✅ Deu certo` / `❌ Não deu certo` inline buttons
+        - Handles feedback justifications (`#F<id>`) and runs self-improvement diagnosis
+        - Handles `#Q<id>` replies for Gupy/portal custom questions
+        - Handles remote commands (`/status`, `/perguntas`, `/melhorias`, `/pausar`, `/retomar`).
         """
         if not self.is_configured:
             return []
@@ -103,7 +176,11 @@ class TelegramService:
             last_update_id = 0
 
         url = f"https://api.telegram.org/bot{self.settings.telegram_bot_token}/getUpdates"
-        params: dict[str, Any] = {"timeout": 0, "limit": 50, "allowed_updates": '["message"]'}
+        params: dict[str, Any] = {
+            "timeout": 0,
+            "limit": 50,
+            "allowed_updates": '["message","callback_query"]',
+        }
         if last_update_id > 0:
             params["offset"] = last_update_id + 1
 
@@ -130,13 +207,20 @@ class TelegramService:
             uid = int(upd.get("update_id") or 0)
             if uid > max_uid:
                 max_uid = uid
+
+            # 1. Inline button click (`✅ Deu certo` / `❌ Não deu certo`)
+            cb = upd.get("callback_query")
+            if isinstance(cb, dict):
+                self._handle_callback_query(cb, expected_chat_id, db)
+                continue
+
+            # 2. User text message
             msg = upd.get("message")
             if not isinstance(msg, dict):
                 continue
             chat_id = str((msg.get("chat") or {}).get("id") or "").strip()
             if chat_id != expected_chat_id:
                 continue
-            # Ignore bot's own messages
             if (msg.get("from") or {}).get("is_bot"):
                 continue
 
@@ -145,20 +229,27 @@ class TelegramService:
                 continue
             msg_id = int(msg.get("message_id") or 0) or None
 
-            # Remote control slash commands
             if text.startswith("/"):
                 self._handle_command(text, db, msg_id)
                 continue
 
-            # Parse answer for an open #Q question
+            # 2a. Check if this message is a justification for a `❌ Não deu certo` feedback (#F)
+            fid, clean_just = self._match_reply_to_feedback(text, msg, db)
+            if fid is not None and clean_just and feedback_analyzer is not None:
+                self._process_feedback_justification(fid, clean_just, feedback_analyzer, msg_id)
+                continue
+
+            # 2b. Check if this message answers an open `#Q` custom portal question
             qid, clean_answer = self._match_reply_to_question(text, msg, db)
             if qid is None or not clean_answer:
                 open_qs = db.list_open_questions()
-                if len(open_qs) > 1:
-                    q_list = "\n".join(f"• #Q{q.id}: {q.question_text[:70]}" for q in open_qs[:8])
+                awaiting_fb = db.list_awaiting_feedback()
+                if len(open_qs) > 1 or (open_qs and awaiting_fb):
+                    hints = [f"• #Q{q.id}: {q.question_text[:60]}" for q in open_qs[:5]]
+                    hints += [f"• #F{f['id']} (justificativa): {f['job_title'][:50]}" for f in awaiting_fb[:5]]
                     self.send_text_with_id(
-                        f"Tenho {len(open_qs)} perguntas abertas — responda usando swipe-to-reply na mensagem da pergunta "
-                        f"ou digite `#Q<número> sua resposta`:\n{q_list}",
+                        "Tenho mais de um item aguardando sua resposta — use swipe-to-reply na mensagem específica "
+                        "ou digite `#Q<n> resposta` / `#F<n> justificativa`:\n" + "\n".join(hints),
                         reply_to_message_id=msg_id,
                     )
                 continue
@@ -179,13 +270,124 @@ class TelegramService:
 
         return resolved
 
-    def _match_reply_to_question(self, text: str, msg: dict[str, Any], db: Database) -> tuple[int | None, str]:
-        # 1. Explicit `#Q12 resposta` or `Q12: resposta`
-        m = TAG_PREFIX_RE.match(text)
+    def _handle_callback_query(self, cb: dict[str, Any], expected_chat_id: str, db: Database) -> None:
+        cb_id = str(cb.get("id") or "")
+        msg = cb.get("message") or {}
+        chat_id = str((msg.get("chat") or {}).get("id") or "").strip()
+        if chat_id != expected_chat_id:
+            return
+
+        data = str(cb.get("data") or "").strip()
+        orig_mid = int(msg.get("message_id") or 0)
+
+        if data.startswith("human_ok:"):
+            try:
+                job_id = int(data.split(":", 1)[1])
+            except ValueError:
+                return
+            job = db.get_job(job_id)
+            if not job:
+                self._answer_callback_query(cb_id, "Vaga não encontrada.")
+                return
+            db.update_job_status(
+                job_id,
+                JobStatus.APPLIED_BROWSER,
+                notes="Confirmada manualmente via botão no Telegram (✅ Deu certo).",
+                mark_applied=True,
+            )
+            db.create_human_feedback(job_id, "SUCCESS", original_reason=str(job.get("notes") or ""))
+            self._answer_callback_query(cb_id, "✅ Marcada como aplicada!")
+            if orig_mid:
+                self._clear_inline_keyboard(orig_mid)
+            self.send_text_with_id(
+                f"✅ Boa! Vaga #{job_id} ({job['title']} — {job['company']}) marcada como APLICADA!\n"
+                "📊 Ela já entrou para a lista de vagas enviadas no seu relatório diário.",
+                reply_to_message_id=orig_mid or None,
+            )
+        elif data.startswith("human_fail:"):
+            try:
+                job_id = int(data.split(":", 1)[1])
+            except ValueError:
+                return
+            job = db.get_job(job_id)
+            if not job:
+                self._answer_callback_query(cb_id, "Vaga não encontrada.")
+                return
+            fid = db.create_human_feedback(
+                job_id,
+                "FAILED_AWAITING_REASON",
+                original_reason=str(job.get("notes") or ""),
+            )
+            self._answer_callback_query(cb_id, "Me conta o motivo para eu melhorar!")
+            if orig_mid:
+                self._clear_inline_keyboard(orig_mid)
+            prompt_mid = self.send_text_with_id(
+                f"📝 Beleza! Me justifique rapidinho por que a vaga #{job_id} ({job['title']}) não deu certo (#F{fid}):\n"
+                "Ex.: \"vaga presencial no RJ\", \"não achou o botão Candidatar-me\", \"vaga encerrada\", \"site pago\"...\n\n"
+                f"💬 Responda esta mensagem aqui (ou digite `#F{fid} motivo`) que eu vou analisar se foi erro meu e já aplicar melhoria automática!",
+                reply_to_message_id=orig_mid or None,
+            )
+            if prompt_mid:
+                db.set_feedback_prompt_msg_id(fid, prompt_mid)
+
+    def _process_feedback_justification(
+        self,
+        feedback_id: int,
+        justification: str,
+        feedback_analyzer: Any,
+        reply_to_msg_id: int | None,
+    ) -> None:
+        diag = feedback_analyzer.process_justification(feedback_id, justification)
+        if not diag:
+            return
+        err_badge = "SIM — erro do agente identificado" if diag.was_agent_error else "NÃO — causa externa (sem erro do agente)"
+        lines = [
+            f"🧠 Diagnóstico do seu feedback (#F{diag.feedback_id} — Vaga #{diag.job_id})",
+            f"• Foi erro do agente? {err_badge}",
+            f"• Análise: {diag.summary}",
+            "• Status da vaga: marcada como DESCARTADA.",
+        ]
+        if diag.improvements_applied:
+            lines.append("\n✅ Melhorias aplicadas automaticamente agora:")
+            for imp in diag.improvements_applied:
+                lines.append(f"  • {imp}")
+        else:
+            lines.append("\n📌 Registrado no histórico sem necessidade de alterar regras.")
+        lines.append("\n📊 Também vou registrar esse aprendizado no seu relatório diário (e no comando /melhorias)!")
+        self.send_text_with_id("\n".join(lines), reply_to_message_id=reply_to_msg_id)
+
+    def _match_reply_to_feedback(self, text: str, msg: dict[str, Any], db: Database) -> tuple[int | None, str]:
+        # 1. Explicit `#F12 motivo` or `F12: motivo`
+        m = TAG_F_PREFIX_RE.match(text)
         if m:
             return int(m.group(1)), m.group(2).strip()
 
-        # 2. Direct swipe-to-reply to the bot's question prompt message
+        # 2. Direct swipe-to-reply to the bot's `#F` prompt message
+        reply_obj = msg.get("reply_to_message")
+        if isinstance(reply_obj, dict):
+            reply_mid = int(reply_obj.get("message_id") or 0)
+            if reply_mid:
+                fb = db.find_awaiting_feedback_by_reply(reply_mid)
+                if fb:
+                    return int(fb["id"]), text.strip()
+            reply_text = str(reply_obj.get("text") or "")
+            fm = re.search(r"#F(\d+)", reply_text, re.IGNORECASE)
+            if fm:
+                return int(fm.group(1)), text.strip()
+
+        # 3. Convenience shortcut: if 1 feedback is awaiting reason and 0 open #Q questions
+        awaiting = db.list_awaiting_feedback()
+        open_qs = db.list_open_questions()
+        if len(awaiting) == 1 and len(open_qs) == 0:
+            return int(awaiting[0]["id"]), text.strip()
+
+        return None, ""
+
+    def _match_reply_to_question(self, text: str, msg: dict[str, Any], db: Database) -> tuple[int | None, str]:
+        m = TAG_Q_PREFIX_RE.match(text)
+        if m:
+            return int(m.group(1)), m.group(2).strip()
+
         reply_obj = msg.get("reply_to_message")
         if isinstance(reply_obj, dict):
             reply_mid = int(reply_obj.get("message_id") or 0)
@@ -193,15 +395,14 @@ class TelegramService:
                 pq = db.find_open_question_by_telegram_message_id(reply_mid)
                 if pq:
                     return pq.id, text.strip()
-            # Also check if the replied message text contains `(#Q12)`
             reply_text = str(reply_obj.get("text") or "")
             qm = re.search(r"#Q(\d+)", reply_text, re.IGNORECASE)
             if qm:
                 return int(qm.group(1)), text.strip()
 
-        # 3. Convenience shortcut: if there is exactly ONE open question, accept the plain reply directly!
         open_qs = db.list_open_questions()
-        if len(open_qs) == 1:
+        awaiting_fb = db.list_awaiting_feedback()
+        if len(open_qs) == 1 and len(awaiting_fb) == 0:
             return open_qs[0].id, text.strip()
 
         return None, ""
@@ -212,11 +413,13 @@ class TelegramService:
             with db._connect() as conn:
                 rows = conn.execute("SELECT status, COUNT(*) AS c FROM jobs GROUP BY status").fetchall()
             open_qs = db.list_open_questions()
+            learned_rules = db.list_learned_rules()
             paused = is_manual_control_active(self.settings.data_dir)
             lines = ["📊 Status do Vaga-Agent 24/7:"]
             for r in rows:
                 lines.append(f"• {r['status']}: {r['c']}")
             lines.append(f"• Perguntas abertas (#Q): {len(open_qs)}")
+            lines.append(f"• Regras aprendidas por feedback: {len(learned_rules)}")
             lines.append(f"• Navegador noVNC: {'⏸️ PAUSADO (controle manual)' if paused else '▶️ ATIVO (automático)'}")
             self.send_text_with_id("\n".join(lines), reply_to_message_id=reply_to)
         elif cmd == "/perguntas":
@@ -229,6 +432,22 @@ class TelegramService:
                     lines.append(f"• #Q{q.id} ({q.job_title[:40]}): {q.question_text[:90]}")
                 lines.append("\nResponda com `#Q<número> sua resposta` ou responda direto à mensagem original.")
                 self.send_text_with_id("\n".join(lines), reply_to_message_id=reply_to)
+        elif cmd == "/melhorias":
+            imps = db.list_recent_improvements(limit=8)
+            rules = db.list_learned_rules()
+            lines = [f"🧠 Melhorias e Aprendizados do Agente ({len(rules)} regras ativas):"]
+            if rules:
+                lines.append("\n📌 Regras dinâmicas aprendidas:")
+                for r in rules[:12]:
+                    lines.append(f"• [{r['rule_type']}] {r['rule_value']}")
+            if imps:
+                lines.append("\n🔍 Últimos feedbacks analisados:")
+                for it in imps[:6]:
+                    tag = "Erro do agente" if it["was_agent_error"] else "Externo"
+                    lines.append(f"• #F{it['id']} ({tag} · {it['job_title'][:35]}): {it['improvement_applied'][:110]}")
+            if not rules and not imps:
+                lines.append("Ainda não há feedbacks analisados. Quando clicar em '❌ Não deu certo' e justificar, as melhorias aparecem aqui!")
+            self.send_text_with_id("\n".join(lines), reply_to_message_id=reply_to)
         elif cmd == "/pausar":
             set_manual_control(self.settings.data_dir, True, "paused via Telegram /pausar")
             self.send_text_with_id(
@@ -247,8 +466,9 @@ class TelegramService:
                 "🤖 Comandos do Vaga-Agent:\n"
                 "• /status — resumo de vagas e fila\n"
                 "• /perguntas — listar perguntas #Q abertas\n"
+                "• /melhorias — ver melhorias aprendidas com seus feedbacks\n"
                 "• /pausar — pausar a IA no noVNC para você usar\n"
                 "• /retomar — devolver o noVNC para a IA\n\n"
-                "💬 Para responder uma pergunta personalizada da Gupy/portal, basta responder a mensagem da pergunta aqui no Telegram!",
+                "💬 Nos alertas de ação humana, use os botões ✅ Deu certo / ❌ Não deu certo para o agente evoluir sozinho!",
                 reply_to_message_id=reply_to,
             )

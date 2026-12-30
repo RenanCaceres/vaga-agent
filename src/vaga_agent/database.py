@@ -105,9 +105,37 @@ class Database:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS human_feedback (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                    outcome TEXT NOT NULL,
+                    original_reason TEXT DEFAULT '',
+                    user_justification TEXT DEFAULT '',
+                    was_agent_error INTEGER DEFAULT 0,
+                    diagnosis_category TEXT DEFAULT '',
+                    diagnosis_summary TEXT DEFAULT '',
+                    improvement_applied TEXT DEFAULT '',
+                    telegram_prompt_msg_id INTEGER DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    resolved_at TEXT DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS learned_rules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    rule_type TEXT NOT NULL,
+                    rule_value TEXT NOT NULL,
+                    reason TEXT DEFAULT '',
+                    source_feedback_id INTEGER DEFAULT 0,
+                    active INTEGER DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(rule_type, rule_value)
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
                 CREATE INDEX IF NOT EXISTS idx_jobs_discovered ON jobs(discovered_at);
                 CREATE INDEX IF NOT EXISTS idx_pq_status ON pending_questions(status);
+                CREATE INDEX IF NOT EXISTS idx_hf_outcome ON human_feedback(outcome);
+                CREATE INDEX IF NOT EXISTS idx_lr_type ON learned_rules(rule_type, active);
                 """
             )
             # Safe schema migration for existing SQLite databases
@@ -503,3 +531,187 @@ class Database:
                 """,
                 (key, str(value), now),
             )
+
+    # ------------------------------------------------------------------
+    # Human-action feedback & dynamic self-improvement learned rules
+    # ------------------------------------------------------------------
+    def create_human_feedback(
+        self,
+        job_id: int,
+        outcome: str,
+        original_reason: str = "",
+        telegram_prompt_msg_id: int = 0,
+    ) -> int:
+        now = _utc_now()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO human_feedback (
+                    job_id, outcome, original_reason, telegram_prompt_msg_id, created_at,
+                    resolved_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    outcome,
+                    original_reason,
+                    int(telegram_prompt_msg_id),
+                    now,
+                    now if outcome == "SUCCESS" else "",
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def set_feedback_prompt_msg_id(self, feedback_id: int, msg_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE human_feedback SET telegram_prompt_msg_id = ? WHERE id = ?",
+                (int(msg_id), feedback_id),
+            )
+
+    def get_feedback(self, feedback_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT hf.*, j.title AS job_title, j.company AS company,
+                       j.apply_url AS apply_url, j.url AS url, j.notes AS job_notes
+                FROM human_feedback hf
+                JOIN jobs j ON j.id = hf.job_id
+                WHERE hf.id = ?
+                """,
+                (feedback_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def find_awaiting_feedback_by_reply(self, telegram_prompt_msg_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT hf.*, j.title AS job_title, j.company AS company,
+                       j.apply_url AS apply_url, j.url AS url, j.notes AS job_notes
+                FROM human_feedback hf
+                JOIN jobs j ON j.id = hf.job_id
+                WHERE hf.telegram_prompt_msg_id = ? AND hf.outcome = 'FAILED_AWAITING_REASON'
+                ORDER BY hf.id DESC LIMIT 1
+                """,
+                (int(telegram_prompt_msg_id),),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_awaiting_feedback(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT hf.*, j.title AS job_title, j.company AS company,
+                       j.apply_url AS apply_url, j.url AS url, j.notes AS job_notes
+                FROM human_feedback hf
+                JOIN jobs j ON j.id = hf.job_id
+                WHERE hf.outcome = 'FAILED_AWAITING_REASON'
+                ORDER BY hf.id DESC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def complete_human_feedback(
+        self,
+        feedback_id: int,
+        user_justification: str,
+        was_agent_error: bool,
+        category: str,
+        diagnosis_summary: str,
+        improvement_applied: str,
+    ) -> None:
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE human_feedback SET
+                    outcome = 'FAILED_ANALYZED',
+                    user_justification = ?,
+                    was_agent_error = ?,
+                    diagnosis_category = ?,
+                    diagnosis_summary = ?,
+                    improvement_applied = ?,
+                    resolved_at = ?
+                WHERE id = ?
+                """,
+                (
+                    user_justification.strip(),
+                    1 if was_agent_error else 0,
+                    category,
+                    diagnosis_summary,
+                    improvement_applied,
+                    now,
+                    feedback_id,
+                ),
+            )
+
+    def add_learned_rule(
+        self,
+        rule_type: str,
+        rule_value: str,
+        reason: str = "",
+        source_feedback_id: int = 0,
+    ) -> bool:
+        val = (rule_value or "").strip()
+        if not val:
+            return False
+        now = _utc_now()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO learned_rules (rule_type, rule_value, reason, source_feedback_id, active, created_at)
+                VALUES (?, ?, ?, ?, 1, ?)
+                ON CONFLICT(rule_type, rule_value) DO UPDATE SET
+                    active = 1,
+                    reason = CASE WHEN excluded.reason != '' THEN excluded.reason ELSE learned_rules.reason END
+                """,
+                (rule_type.strip(), val, reason.strip(), int(source_feedback_id), now),
+            )
+            return cur.rowcount > 0
+
+    def list_learned_rules(self, rule_type: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if rule_type:
+                rows = conn.execute(
+                    "SELECT * FROM learned_rules WHERE rule_type = ? AND active = 1 ORDER BY id DESC",
+                    (rule_type,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM learned_rules WHERE active = 1 ORDER BY id DESC"
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_recent_improvements(
+        self,
+        limit: int = 20,
+        day_prefix: str | None = None,
+        tz_name: str = "America/Sao_Paulo",
+    ) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if day_prefix:
+                start_utc, end_utc = self._local_day_utc_bounds(day_prefix, tz_name)
+                rows = conn.execute(
+                    """
+                    SELECT hf.*, j.title AS job_title, j.company AS company, j.url AS url
+                    FROM human_feedback hf
+                    JOIN jobs j ON j.id = hf.job_id
+                    WHERE hf.outcome = 'FAILED_ANALYZED'
+                      AND hf.resolved_at >= ? AND hf.resolved_at < ?
+                    ORDER BY hf.id DESC LIMIT ?
+                    """,
+                    (start_utc, end_utc, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT hf.*, j.title AS job_title, j.company AS company, j.url AS url
+                    FROM human_feedback hf
+                    JOIN jobs j ON j.id = hf.job_id
+                    WHERE hf.outcome = 'FAILED_ANALYZED'
+                    ORDER BY hf.id DESC LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+            return [dict(r) for r in rows]

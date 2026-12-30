@@ -19,6 +19,7 @@ from .collectors import (
 from .config import Settings
 from .database import Database
 from .email_service import EmailService
+from .feedback_analyzer import FeedbackAnalyzer
 from .llm_client import LLMClient
 from .matcher import JobMatcher
 from .models import ApplyChannel, JobPosting, JobStatus
@@ -38,13 +39,21 @@ class VagaOrchestrator:
         self.settings = settings
         self.db = Database(settings.db_path)
         self.llm = LLMClient(settings)
-        self.matcher = JobMatcher(settings, self.llm)
+        self.matcher = JobMatcher(settings, self.llm, db=self.db)
         self.tailor = ResumeTailor(settings, self.llm)
         self.qa = QAManager(settings, self.db, self.llm)
+        self.feedback_analyzer = FeedbackAnalyzer(settings, self.db, self.llm)
         self.email = EmailService(settings)
         self.telegram = TelegramService(settings)
         self.email_applier = EmailApplier(settings, self.db, self.email)
-        self.browser_applier = BrowserApplier(settings, self.db, self.qa, self.email, self.telegram)
+        self.browser_applier = BrowserApplier(
+            settings,
+            self.db,
+            self.qa,
+            self.email,
+            self.telegram,
+            matcher=self.matcher,
+        )
         self.reporter = DailyReporter(settings, self.db, self.email, self.telegram)
         # Shared SearchClient so a tripped circuit breaker (e.g., Serper out of credits)
         # immediately switches BOTH LinkedInPostsCollector and GupySearchCollector to backup!
@@ -119,14 +128,18 @@ class VagaOrchestrator:
     def poll_telegram_replies(self) -> list[dict[str, Any]]:
         if not self.telegram.is_configured:
             return []
-        resolved = self.telegram.poll_qa_replies(self.db, self.qa)
+        resolved = self.telegram.poll_qa_replies(self.db, self.qa, feedback_analyzer=self.feedback_analyzer)
         if resolved:
             logger.info("Resolved %d Q&A Telegram replies; triggering queue resume", len(resolved))
             self.process_pending_applications()
         return resolved
 
     def poll_qa_replies(self) -> list[dict[str, Any]]:
-        resolved_tg = self.telegram.poll_qa_replies(self.db, self.qa) if self.telegram.is_configured else []
+        resolved_tg = (
+            self.telegram.poll_qa_replies(self.db, self.qa, feedback_analyzer=self.feedback_analyzer)
+            if self.telegram.is_configured
+            else []
+        )
         resolved_email = self.email.poll_qa_replies(self.db, self.qa)
         resolved = resolved_tg + resolved_email
         if resolved:

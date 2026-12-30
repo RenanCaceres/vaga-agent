@@ -119,12 +119,14 @@ class BrowserApplier:
         qa_manager: QAManager,
         email_service: EmailService,
         telegram_service: TelegramService | None = None,
+        matcher: Any | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
         self.qa = qa_manager
         self.email = email_service
         self.telegram = telegram_service
+        self.matcher = matcher
 
     def apply(self, job_row: dict[str, Any]) -> JobStatus:
         job_id = int(job_row["id"])
@@ -232,6 +234,33 @@ class BrowserApplier:
                         page.wait_for_timeout(2500)
 
                     self._dismiss_cookie_banner(page)
+
+                    # LIVE PAGE RE-VALIDATION: before clicking or bothering the user, check if the
+                    # full loaded page reveals Presencial/Híbrido in another city (e.g. RJ/SP), closed job,
+                    # PJ-only, exclusive PCD, or dynamically learned rejection rules!
+                    if self.matcher is not None:
+                        live_text = page.inner_text("body") if page.locator("body").count() else ""
+                        if not (is_gupy and self._is_gupy_still_loading(live_text)):
+                            disq_status, disq_reason = self.matcher.check_live_page_disqualification(
+                                live_text,
+                                page.url or apply_url,
+                                job_title=str(job_row.get("title") or ""),
+                            )
+                            if disq_status is not None:
+                                logger.info(
+                                    "Live page re-validation disqualified job #%d (%s): %s",
+                                    job_id,
+                                    disq_status.value,
+                                    disq_reason,
+                                )
+                                self.db.update_job_status(job_id, disq_status, notes=disq_reason)
+                                if disq_status == JobStatus.PJ_MANUAL_REVIEW and self.telegram and self.telegram.is_configured:
+                                    self.telegram.send_text(
+                                        f"⚠️ Vaga PJ detectada na página (NÃO aplicada):\n"
+                                        f"{job_row['title']} — {job_row['company']}\nLink: {apply_url}"
+                                    )
+                                context.close()
+                                return disq_status
 
                     if is_gupy:
                         status = self._run_gupy_registration(page, job_row, apply_url, pdf_path_str, contract, work_mode)
@@ -421,6 +450,56 @@ class BrowserApplier:
             pdf_path_str,
         )
 
+    def _get_apply_cta_labels(self) -> list[str]:
+        """Combines built-in Apply CTA button labels with dynamically learned button texts from SQLite."""
+        defaults = [
+            "Candidatar-me",
+            "Candidatar-se para a vaga",
+            "Candidatar-se",
+            "Quero me candidatar",
+            "Aplicar para esta vaga",
+            "Aplicar para a vaga",
+            "Aplicar agora",
+            "Inscrever-me",
+            "Inscrever-se",
+            "Enviar candidatura",
+            "Finalizar candidatura",
+            "Apply now",
+            "Easy Apply",
+        ]
+        learned: list[str] = []
+        try:
+            for r in self.db.list_learned_rules("apply_button_text"):
+                val = str(r.get("rule_value") or "").strip()
+                if val and val.lower() not in [d.lower() for d in defaults + learned]:
+                    learned.append(val)
+        except Exception:
+            pass
+        return learned + defaults
+
+    def _find_visible_apply_cta(self, page: Any) -> Any | None:
+        """Finds a visible <button>, <a>, or [role=button] matching built-in or learned apply CTA labels."""
+        for label in self._get_apply_cta_labels():
+            safe = label.replace('"', "")
+            loc = page.locator(
+                f'button:has-text("{safe}"), a:has-text("{safe}"), '
+                f'[role="button"]:has-text("{safe}"), input[type="submit"][value*="{safe}" i]'
+            )
+            for i in range(min(loc.count(), 6)):
+                cand = loc.nth(i)
+                try:
+                    if not cand.is_visible() or cand.is_disabled():
+                        continue
+                    txt = (cand.inner_text() or cand.get_attribute("value") or "").strip()
+                    low = txt.lower()
+                    # Avoid clicking nav search/login/share buttons or unrelated cards when exact CTA exists
+                    if len(txt) > 55 or any(bad in low for bad in ("achar vagas", "buscar", "pesquisar", "anunciar", "cadastrar cv", "login")):
+                        continue
+                    return cand
+                except Exception:
+                    continue
+        return None
+
     def _run_generic_form(
         self,
         page: Any,
@@ -448,14 +527,41 @@ class BrowserApplier:
                 pdf_path_str,
             )
 
-        self._upload_pdf_if_present(page, job_id, pdf_path_str)
-        missing = self._fill_visible_fields(page, job_id, contract, work_mode)
+        # If this is a job landing page (like InfoJobs / TrilhaDev / Catho) without visible form inputs yet,
+        # look for an Apply CTA button (`CANDIDATAR-ME`, `Candidatar-se`, or learned button text) and click it!
+        has_form_inputs = page.locator('input[type="file"], input[type="email"], textarea').count() > 0
+        if not has_form_inputs:
+            cta = self._find_visible_apply_cta(page)
+            if cta is not None:
+                try:
+                    cta.click(timeout=5000)
+                    page.wait_for_timeout(3000)
+                    self._dismiss_cookie_banner(page)
+                except Exception as exc:
+                    logger.debug("Apply CTA click on job #%d failed: %s", job_id, exc)
+                # Re-check gate/login wall after clicking Apply CTA (e.g., InfoJobs login screen!)
+                after_cta_text = page.inner_text("body") if page.locator("body").count() else ""
+                after_cta_html = page.content()
+                gate_cta = detect_human_gate(after_cta_text, after_cta_html)
+                if gate_cta:
+                    return self._pause_for_human(page, job_row, page.url or apply_url, gate_cta, pdf_path_str)
+                if any(sig in after_cta_text.lower() for sig in GUPY_SUCCESS_SIGNALS):
+                    self.db.update_job_status(
+                        job_id,
+                        JobStatus.APPLIED_BROWSER,
+                        notes=f"Candidatura enviada via Chromium em {page.url or apply_url}",
+                        mark_applied=True,
+                    )
+                    return JobStatus.APPLIED_BROWSER
+
+        did_upload = self._upload_pdf_if_present(page, job_id, pdf_path_str)
+        missing, filled_count = self._fill_visible_fields_with_count(page, job_id, contract, work_mode)
         if missing:
-            return self._pause_for_unknown_question(job_row, apply_url, missing[0])
+            return self._pause_for_unknown_question(job_row, page.url or apply_url, missing[0])
 
         gate_after = detect_human_gate(page.inner_text("body"), page.content())
         if gate_after:
-            return self._pause_for_human(page, job_row, apply_url, gate_after, pdf_path_str)
+            return self._pause_for_human(page, job_row, page.url or apply_url, gate_after, pdf_path_str)
 
         if self.settings.dry_run:
             shot = self.settings.screenshots_dir / f"job_{job_id}_dryrun.png"
@@ -468,38 +574,74 @@ class BrowserApplier:
             )
             return JobStatus.SIMULATED_DRY_RUN
 
-        submit_btn = page.locator(
-            'button[type="submit"], input[type="submit"], '
-            'button:has-text("Enviar"), button:has-text("Candidatar"), button:has-text("Submit"), button:has-text("Apply")'
-        )
-        if submit_btn.count() > 0 and submit_btn.first.is_visible():
-            submit_btn.first.click()
-            page.wait_for_timeout(2500)
-            self.db.update_job_status(
-                job_id,
-                JobStatus.APPLIED_BROWSER,
-                notes=f"Formulário enviado via Chromium em {apply_url}",
-                mark_applied=True,
-            )
-            return JobStatus.APPLIED_BROWSER
+        # Only submit when we actually filled >= 1 form field or uploaded a resume PDF (never click a page search bar!)
+        if filled_count > 0 or did_upload:
+            submit_btn = self._find_visible_apply_cta(page)
+            if submit_btn is None:
+                cand_sub = page.locator(
+                    'button[type="submit"]:not(:has-text("Buscar")):not(:has-text("Achar")):not(:has-text("Pesquisar")), '
+                    'button:has-text("Enviar"), button:has-text("Submit")'
+                )
+                if cand_sub.count() > 0 and cand_sub.first.is_visible():
+                    submit_btn = cand_sub.first
+
+            if submit_btn is not None:
+                submit_btn.click()
+                page.wait_for_timeout(3000)
+                self.db.update_job_status(
+                    job_id,
+                    JobStatus.APPLIED_BROWSER,
+                    notes=f"Formulário enviado via Chromium ({filled_count} campos, PDF={'sim' if did_upload else 'não'}) em {page.url or apply_url}",
+                    mark_applied=True,
+                )
+                return JobStatus.APPLIED_BROWSER
 
         return self._pause_for_human(
             page,
             job_row,
-            apply_url,
-            "Formulário não possui botão de envio padrão identificável; pausado para conclusão manual.",
+            page.url or apply_url,
+            "Portal exige cadastro/login ou redirecionamento externo sem formulário direto identificável; pausado para você concluir.",
             pdf_path_str,
         )
 
-    def _upload_pdf_if_present(self, page: Any, job_id: int, pdf_path_str: str) -> None:
+    def _upload_pdf_if_present(self, page: Any, job_id: int, pdf_path_str: str) -> bool:
         if not pdf_path_str or not Path(pdf_path_str).exists():
-            return
+            return False
         file_inputs = page.locator('input[type="file"]')
         if file_inputs.count() > 0:
             try:
                 file_inputs.first.set_input_files(pdf_path_str)
+                return True
             except Exception as exc:
                 logger.debug("File upload skipped on job #%d: %s", job_id, exc)
+        return False
+
+    def _fill_visible_fields_with_count(
+        self,
+        page: Any,
+        job_id: int,
+        contract: ContractType,
+        work_mode: WorkMode,
+        is_gupy: bool = False,
+    ) -> tuple[list[tuple[str, str, list[str]]], int]:
+        before_vals = 0
+        try:
+            inp_all = page.locator('input[type="text"], input[type="email"], input[type="tel"], input[type="url"], textarea')
+            for i in range(min(inp_all.count(), 40)):
+                if inp_all.nth(i).is_visible() and (inp_all.nth(i).input_value() or "").strip():
+                    before_vals += 1
+        except Exception:
+            pass
+        missing = self._fill_visible_fields(page, job_id, contract, work_mode, is_gupy=is_gupy)
+        after_vals = 0
+        try:
+            inp_all = page.locator('input[type="text"], input[type="email"], input[type="tel"], input[type="url"], textarea')
+            for i in range(min(inp_all.count(), 40)):
+                if inp_all.nth(i).is_visible() and (inp_all.nth(i).input_value() or "").strip():
+                    after_vals += 1
+        except Exception:
+            pass
+        return missing, max(0, after_vals - before_vals)
 
     def _fill_visible_fields(
         self,
@@ -944,12 +1086,13 @@ class BrowserApplier:
                 reason=reason,
                 pdf_path=pdf_path,
             )
-        if self.telegram:
-            self.telegram.send_text(
-                f"⏸️ Ação humana necessária (#{job_id}): {job_row['title']} ({job_row['company']})\n"
-                f"Motivo: {reason}\nLink: {apply_url}\n\n"
-                f"💡 Você pode abrir o link direto no seu navegador OU assumir o noVNC sem a IA mexer rodando:\n"
-                f"docker exec -it vaga-agent-24x7 vaga-agent open-novnc --job-id {job_id}"
+        if self.telegram and self.telegram.is_configured:
+            self.telegram.send_human_action_prompt(
+                job_id=job_id,
+                job_title=job_row["title"],
+                company=job_row["company"],
+                job_url=apply_url,
+                reason=reason,
             )
 
     @staticmethod

@@ -115,7 +115,7 @@
   </div>
 
   <div class="section">
-    <h2>❓ Perguntas Inéditas de Formulário (Responda o e-mail específico para o agente retomar)</h2>
+    <h2>❓ Perguntas Inéditas de Formulário (Responda no Telegram ou e-mail para o agente retomar)</h2>
     {% if qa_jobs %}
     <table>
       <thead><tr><th>ID</th><th>Vaga</th><th>Pergunta Pendente</th></tr></thead>
@@ -131,6 +131,27 @@
     </table>
     {% else %}
     <p class="empty">Nenhuma pergunta pendente no momento.</p>
+    {% endif %}
+  </div>
+
+  <div class="section">
+    <h2>🧠 Melhorias e Aprendizados do Agente (Feedbacks de Hoje · {{ learned_rules | length if learned_rules else 0 }} regras ativas)</h2>
+    {% if improvements %}
+    <table>
+      <thead><tr><th>Feedback</th><th>Vaga</th><th>Diagnóstico</th><th>Melhoria Aplicada</th></tr></thead>
+      <tbody>
+        {% for imp in improvements %}
+        <tr>
+          <td><span class="badge {{ 'b-human' if imp.was_agent_error else 'b-dry' }}">#F{{ imp.id }} · {{ 'Erro do agente' if imp.was_agent_error else 'Externo' }}</span></td>
+          <td><strong>{{ imp.job_title }}</strong><br><small>Sua justificativa: {{ imp.user_justification }}</small></td>
+          <td>{{ imp.diagnosis_summary }}</td>
+          <td>{{ imp.improvement_applied }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="empty">Nenhum feedback negativo analisado hoje.</p>
     {% endif %}
   </div>
 </div>

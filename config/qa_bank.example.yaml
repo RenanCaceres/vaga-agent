@@ -11,6 +11,7 @@ candidate_rules:
   # true = apenas vagas para o Brasil (descarta vagas internacionais)
   only_brazil_jobs: true
   accepts_remote: true
+  only_local_onsite: true
   hybrid_max_distance_km: 50
   hybrid_allowed_cities_50km:
     - "Cornélio Procópio"
