@@ -1009,6 +1009,14 @@ class BrowserApplier:
                     if el_type == "number":
                         digits = re.sub(r"[^\d]", "", answer)
                         answer = digits or answer
+                    elif "cpf" in low_lbl:
+                        cpf_digits = re.sub(r"[^\d]", "", answer)
+                        hint_txt = f"{label} {el.get_attribute('placeholder') or ''}"
+                        if len(cpf_digits) == 11:
+                            if any(k in low_lbl for k in ("apenas números", "somente números", "sem pontos", "sem pontuação")):
+                                answer = cpf_digits
+                            elif any(tok in hint_txt.lower() for tok in (".", "-", "xxx", "000", "formato")):
+                                answer = f"{cpf_digits[:3]}.{cpf_digits[3:6]}.{cpf_digits[6:9]}-{cpf_digits[9:]}"
                     elif el_type == "tel" or any(k in low_lbl for k in ("celular", "telefone", "whatsapp", "phone")):
                         # Strip +55 ONLY if a separate country-code picker exists AND the field itself did NOT start with "+55"
                         if not cur_val.startswith("+") and page.locator('text=/BR\\+55|\\+55/').count() > 0:

@@ -257,13 +257,41 @@
     return true;
   }
 
-  function formatCpf(rawCpf, placeholder = "") {
+  function formatCpf(rawCpf, hintText = "") {
     const digits = String(rawCpf || "").replace(/\D/g, "");
     if (digits.length !== 11) return rawCpf || "";
-    if (placeholder.includes(".") || placeholder.includes("-")) {
+    const low = normText(hintText);
+    if (
+      low.includes("apenas numeros") ||
+      low.includes("somente numeros") ||
+      low.includes("sem pontos") ||
+      low.includes("sem pontuacao") ||
+      low.includes("sem traco")
+    ) {
+      return digits;
+    }
+    if (
+      hintText.includes(".") ||
+      hintText.includes("-") ||
+      /xxx|000|999|formato/i.test(hintText)
+    ) {
       return `${digits.slice(0, 3)}.${digits.slice(3, 6)}.${digits.slice(6, 9)}-${digits.slice(9)}`;
     }
     return digits;
+  }
+
+  function formatDateValue(rawDate, hintText = "", inputType = "") {
+    const m = String(rawDate || "").match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+    if (!m) return rawDate || "";
+    const [, dd, mm, yyyy] = m;
+    const low = normText(hintText);
+    if (inputType === "date" || /yyyy-mm-dd|aaaa-mm-dd/i.test(low)) {
+      return `${yyyy}-${mm}-${dd}`;
+    }
+    if (/mm\/aaaa|mm\/yyyy|mes\/ano/i.test(low)) {
+      return `${mm}/${yyyy}`;
+    }
+    return `${dd}/${mm}/${yyyy}`;
   }
 
   function isVisible(el) {
@@ -325,7 +353,7 @@
       return null;
     }
     if (low.includes("cpf")) {
-      return profile.cpf ? formatCpf(profile.cpf, el.placeholder || "") : null;
+      return profile.cpf ? formatCpf(profile.cpf, `${label} ${el.placeholder || ""}`) : null;
     }
     if (low.includes("linkedin")) {
       return profile.linkedin || null;
@@ -401,7 +429,9 @@
       return profile.course || null;
     }
     if (low.includes("formatura") || low.includes("conclusao")) {
-      return profile.graduation_date || null;
+      return profile.graduation_date
+        ? formatDateValue(profile.graduation_date, `${label} ${el.placeholder || ""}`, type)
+        : null;
     }
     if (low.includes("periodo") || low.includes("semestre")) {
       return profile.period || null;
